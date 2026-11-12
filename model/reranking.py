@@ -92,7 +92,7 @@ class Rerank_Module(nn.Module):
         p_patch_top_k_norm = p_patch_top_k_norm.view(1, N_t * K, 1, 2)              # (1, N_t * K, 1, 2)
         p_patch_top_k_norm = p_patch_top_k_norm.expand(-1, -1, self.num_level, -1)  # (1, N_t * K, 4, 2)
 
-        f_scales = torch.cat([f4, f8, f16, f32], dim=1)                          # (1, P + P // 4 + P // 16 + P // 64, D)
+        f_scales = torch.cat([f4, f8, f16, f32], dim=1)
 
         q_top_k = q_t.unsqueeze(2).expand(-1, -1, K, -1).reshape(1, N_t * K, D)  # (1, N_t * K, D)
 
@@ -110,15 +110,23 @@ class Rerank_Module(nn.Module):
         u_logit_top_k = self.certainty_layer(q_top_k).squeeze(-1) # (1, N_t, K)
         s_logit_top_k = self.score_layer(q_top_k).squeeze(-1)     # (1, N_t, K)
 
+        q_t = self._fuse_candidates(q_t, q_top_k, s_logit_top_k)
+
+        return q_t, p_patch_top_k, u_logit_top_k, s_logit_top_k
+
+    def _fuse_candidates(self, q_t, q_top_k, scores, attention_bias=None):
+        """Keep candidate extraction shared with optional score-guided fusion."""
+        N_t = q_t.shape[1]
+        K, D = self.K, self.D
         q_top_k = q_top_k.view(N_t, K, D)  # (N_t, K, D)
         q_t = q_t.view(N_t, 1, D)          # (N_t, 1, D)
         q_t_init = q_t.clone()             # (N_t, 1, D)
 
-        q_t = self.fusion(q_t, q_top_k, q_top_k)                               # (N_t, 1, D)
+        q_t = self.fusion(q_t, q_top_k, q_top_k, attention_bias=attention_bias)
         q_t = self.final_projection_layer(torch.cat([q_t, q_t_init], dim=-1))  # (N_t, 1, D)
         q_t = q_t.view(1, N_t, D)  # (1, N_t, D)
 
-        return q_t, p_patch_top_k, u_logit_top_k, s_logit_top_k
+        return q_t
 
 
 

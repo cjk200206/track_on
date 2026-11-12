@@ -4,7 +4,8 @@ import torch
 
 
 def memory_parameter(name):
-    return name.startswith(("memory_reliability.", "rgb_memory_reader."))
+    return name.startswith(("memory_reliability.", "rgb_memory_reader.", "rgb_memory_writer.",
+                            "reranking_head.score_prior."))
 
 
 def build_ft_optimizer(model, args):

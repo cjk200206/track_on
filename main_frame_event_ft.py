@@ -708,10 +708,10 @@ def main():
         if cli.check_data:
             inspect_data(train_loader, run_dir)
             return
-        from model.trackon import Track_On2
+        from model.adaptive_trackon import build_tracker
 
         started = perf_counter()
-        model = Track_On2(args).to(device)
+        model = build_tracker(args).to(device)
         if not cli.resume:
             load_pretrained_weights(model, args.checkpoint_path)
         if dist.is_initialized():

@@ -1,5 +1,5 @@
 import torch
-from model.trackon import Track_On2
+from model.adaptive_trackon import build_tracker
 import torch.nn.functional as F
 from utils.coord_utils import get_points_on_a_grid
 from utils.train_utils import load_pretrained_weights
@@ -14,7 +14,7 @@ class Predictor(torch.nn.Module):
         if model_args is None:
             model_args = self._default_args()
 
-        self.model = Track_On2(model_args)
+        self.model = build_tracker(model_args)
 
         if checkpoint_path is not None:
             allowed = ("trajectory_scorer.",) if self.model.trajectory_scorer is not None else ()
@@ -190,7 +190,12 @@ class Predictor(torch.nn.Module):
         # Update active points only; unused capacity stays empty for future queries.
         for bank, write in ((self.memory, True), (self.rgb_memory, new_rgb)):
             if bank is not None and write:
-                updated = bank.select(slice(0, self.N)).append(q_new, entry)
+                value = q_new
+                if bank is self.rgb_memory:
+                    scale = p.new_tensor([self.model.W / W, self.model.H / H])
+                    value = self.model._rgb_memory_value(
+                        self.q_init[:self.N], q_new, frame_features[:4], p * scale)
+                updated = bank.select(slice(0, self.N)).append(value, entry)
                 bank.values[:self.N] = updated.values
                 bank.mask[:self.N] = updated.mask
                 if bank.history is not None:

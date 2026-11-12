@@ -139,6 +139,10 @@ class Track_On2(nn.Module):
         bias = self.memory_reliability(history[..., 2:].detach()).transpose(1, 2)
         return F.pad(bias, (0, 1))  # The current query has no reliability bias.
 
+    def _rgb_memory_value(self, query_init, query, features, positions):
+        """RGB write extension point; positions are in model-input pixels."""
+        return query
+
     def _predict_position(self, q, features, patches, rerank_scores, memory, history, mask):
         """Share localization between training, online and streaming inference."""
         if self.candidate_scorer is None:
@@ -372,7 +376,8 @@ class Track_On2(nn.Module):
                 c1 = self.multiscale_correlation(q_t, f4_t, f8_t, f16_t, f32_t,
                                                  trajectory_history=history_t, temporal_mask=memory_mask_t, stage=0)
 
-                q_t, p_patch_top_k, u_logit_top_k, s_logit_top_k = self.reranking_head(q_t, f4_t, f8_t, f16_t, f32_t, c1)  # (1, N_t, D), (1, N_t, K, 2), (1, N_t, K), (1, N_t, K)
+                q_t, p_patch_top_k, u_logit_top_k, s_logit_top_k = self.reranking_head(
+                    q_t, f4_t, f8_t, f16_t, f32_t, c1)
                 q_t = self.projection2(q_t)                                                             # (1, N_t, D)
                 p_patch, o, v_logit, u_logit, c2, candidates = self._predict_position(
                     q_t, (f4_t, f8_t, f16_t, f32_t), p_patch_top_k, s_logit_top_k,
@@ -399,7 +404,10 @@ class Track_On2(nn.Module):
                          if self.uses_history else None)
                 memories[b] = memories[b].append(q_t[0], entry, available_queries)
                 if rgb_memories is not None and rgb_arrivals[b, t]:
-                    rgb_memories[b] = rgb_memories[b].append(q_t[0], entry, available_queries)
+                    value = self._rgb_memory_value(
+                        query_init[b, available_queries], q_t[0],
+                        (f4_t, f8_t, f16_t, f32_t), p_patch[0] + o[-1])
+                    rgb_memories[b] = rgb_memories[b].append(value, entry, available_queries)
 
             
         # P = indices_to_coords(torch.argmax(C1.detach(), dim=-1), self.input_size, self.stride)   # (B, T, N, 2), in range [H, W]
@@ -521,7 +529,10 @@ class Track_On2(nn.Module):
                          if self.uses_history else None)
                 memories[b] = memories[b].append(q_t[0], entry, available_queries)
                 if rgb_memories is not None:
-                    rgb_memories[b] = rgb_memories[b].append(q_t[0], entry, available_queries)
+                    value = self._rgb_memory_value(
+                        query_init[b, available_queries], q_t[0],
+                        (f4_t, f8_t, f16_t, f32_t), p_patch[0] + o[-1])
+                    rgb_memories[b] = rgb_memories[b].append(value, entry, available_queries)
 
         # === Output ===
         P[..., 0] = (P[..., 0] / self.W) * W_in
