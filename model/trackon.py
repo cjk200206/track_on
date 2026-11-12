@@ -8,7 +8,7 @@ import torch.nn.functional as F
 import torch
 
 from model.event_backbone import EventBackbone, build_backbone
-from model.modules import MHA_Block, SimpleFPN
+from model.modules import MHA_Block, SimpleFPN, multiscale_tokens
 from model.prediction_head import Prediction_Head
 from model.reranking import Rerank_Module
 from model.trajectory_history import TrajectoryHistoryScorer, trajectory_entry
@@ -139,21 +139,22 @@ class Track_On2(nn.Module):
         bias = self.memory_reliability(history[..., 2:].detach()).transpose(1, 2)
         return F.pad(bias, (0, 1))  # The current query has no reliability bias.
 
-    def _rgb_memory_value(self, query_init, query, features, positions):
+    def _rgb_memory_value(self, query_init, query, features, positions, f_scales=None):
         """RGB write extension point; positions are in model-input pixels."""
         return query
 
-    def _predict_position(self, q, features, patches, rerank_scores, memory, history, mask):
+    def _predict_position(self, q, features, patches, rerank_scores, memory, history, mask,
+                          f_scales=None):
         """Share localization between training, online and streaming inference."""
         if self.candidate_scorer is None:
             c2 = self.multiscale_correlation(q, *features, trajectory_history=history,
                                             temporal_mask=mask, stage=1)
             patch = indices_to_coords(c2.detach().argmax(-1).unsqueeze(1),
                                      self.input_size, self.stride).squeeze(1)
-            offsets, visibility, uncertainty = self.prediction_head(q, *features, patch)
+            offsets, visibility, uncertainty = self.prediction_head(q, *features, patch, f_scales=f_scales)
             return patch, offsets, visibility, uncertainty, c2, None
 
-        offsets, visibility, uncertainty = self.prediction_head(q, *features, patches)
+        offsets, visibility, uncertainty = self.prediction_head(q, *features, patches, f_scales=f_scales)
         positions = patches[0] + offsets[-1]
         scores = self.candidate_scorer(positions, features, memory, history, mask, self.t_embedding)
         # Initialization uses the already supervised reranking head, not empty tokens.
@@ -272,16 +273,18 @@ class Track_On2(nn.Module):
         queries[..., 1] = (queries[..., 1] / W_in)
 
         video = video.view(B * T, 3, H_in, W_in) / 255.0                        # (B * T, 3, H, W), to [0, 1]
-        video = F.interpolate(video, size=self.input_size, mode="bilinear", align_corners=False)
+        if (H_in, W_in) != (self.H, self.W):
+            video = F.interpolate(video, size=self.input_size, mode="bilinear", align_corners=False)
         video = video.view(B, T, 3, self.H, self.W)                             # (B, T, 3, H, W)
         if events is not None:
             if events.shape[:2] != (B, T) or events.shape[-2:] != (H_in, W_in):
                 raise ValueError("events must match the video batch, time, height, and width")
             event_channels = events.shape[2]
-            events = F.interpolate(
-                events.reshape(B * T, event_channels, H_in, W_in),
-                size=self.input_size, mode="bilinear", align_corners=False,
-            ).reshape(B, T, event_channels, self.H, self.W)
+            if (H_in, W_in) != (self.H, self.W):
+                events = F.interpolate(
+                    events.reshape(B * T, event_channels, H_in, W_in),
+                    size=self.input_size, mode="bilinear", align_corners=False,
+                ).reshape(B, T, event_channels, self.H, self.W)
         # === === ===
 
         # == Feature Projection ==
@@ -376,12 +379,13 @@ class Track_On2(nn.Module):
                 c1 = self.multiscale_correlation(q_t, f4_t, f8_t, f16_t, f32_t,
                                                  trajectory_history=history_t, temporal_mask=memory_mask_t, stage=0)
 
+                f_scales = multiscale_tokens((f4_t, f8_t, f16_t, f32_t))
                 q_t, p_patch_top_k, u_logit_top_k, s_logit_top_k = self.reranking_head(
-                    q_t, f4_t, f8_t, f16_t, f32_t, c1)
+                    q_t, f4_t, f8_t, f16_t, f32_t, c1, f_scales=f_scales)
                 q_t = self.projection2(q_t)                                                             # (1, N_t, D)
                 p_patch, o, v_logit, u_logit, c2, candidates = self._predict_position(
                     q_t, (f4_t, f8_t, f16_t, f32_t), p_patch_top_k, s_logit_top_k,
-                    bank.values, history_t, memory_mask_t)
+                    bank.values, history_t, memory_mask_t, f_scales=f_scales)
                 # === === ===
 
                 C1[b, t, available_queries] = c1.squeeze(0).float()         # (1, N_t, P) 
@@ -406,7 +410,7 @@ class Track_On2(nn.Module):
                 if rgb_memories is not None and rgb_arrivals[b, t]:
                     value = self._rgb_memory_value(
                         query_init[b, available_queries], q_t[0],
-                        (f4_t, f8_t, f16_t, f32_t), p_patch[0] + o[-1])
+                        (f4_t, f8_t, f16_t, f32_t), p_patch[0] + o[-1], f_scales=f_scales)
                     rgb_memories[b] = rgb_memories[b].append(value, entry, available_queries)
 
             

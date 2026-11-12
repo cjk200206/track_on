@@ -3,7 +3,7 @@
 import torch
 from torch import nn
 
-from model.modules import DMSMHA_Block
+from model.modules import DMSMHA_Block, multiscale_tokens
 
 
 class LocalMemoryWriter(nn.Module):
@@ -22,12 +22,13 @@ class LocalMemoryWriter(nn.Module):
         self.register_buffer("start_levels", torch.cat((torch.zeros(1, dtype=torch.long),
                                                        shapes.prod(-1).cumsum(0)[:-1])), persistent=False)
 
-    def forward(self, query_init, query, features, positions):
+    def forward(self, query_init, query, features, positions, f_scales=None):
         """Positions use model-input pixels; gradients flow through written features."""
         reference = (positions.detach() / self.image_size).clamp(0, 1)
         reference = reference[None, :, None].expand(1, -1, 4, -1)
         seed = self.query_projection(torch.cat((query_init, query), dim=-1))[None]
-        f_scales = torch.cat(features, dim=1)
+        if f_scales is None:
+            f_scales = multiscale_tokens(features)
         local = self.local_attention(seed, f_scales, f_scales, reference,
                                      self.spatial_shapes, self.start_levels)
         return query + self.output_projection(local[0])

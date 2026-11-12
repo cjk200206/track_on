@@ -25,10 +25,10 @@ class AdaptiveTrackOn(Track_On2):
             prefixes += ("rgb_memory_writer.",)
         return prefixes
 
-    def _rgb_memory_value(self, query_init, query, features, positions):
+    def _rgb_memory_value(self, query_init, query, features, positions, f_scales=None):
         if self.rgb_memory_writer is None:
             return query
-        return self.rgb_memory_writer(query_init, query, features, positions)
+        return self.rgb_memory_writer(query_init, query, features, positions, f_scales=f_scales)
 
 
 def build_tracker(args):

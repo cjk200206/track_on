@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torchvision.transforms as T
 
-from model.modules import DMSMHA_Block
+from model.modules import DMSMHA_Block, multiscale_tokens
 
 class Prediction_Head(nn.Module):
     def __init__(self, args, nhead):
@@ -57,7 +57,7 @@ class Prediction_Head(nn.Module):
         self.register_buffer("start_levels", start_levels, persistent=False)
 
 
-    def forward(self, q_t, h4, h8, h16, h32, target_coordinates):
+    def forward(self, q_t, h4, h8, h16, h32, target_coordinates, f_scales=None):
         # :args q_t: (1, N, D)
         # :args h4: (1, P, D)
         # :args f8: (1, P // 4, D)
@@ -83,7 +83,8 @@ class Prediction_Head(nn.Module):
         target_coordinates = torch.clamp(target_coordinates, 0, 1)
         reference_points = target_coordinates.unsqueeze(2).expand(-1, -1, 4, -1)                            # (1, N, 4, 2)
 
-        f_scales = torch.cat([h4, h8, h16, h32], dim=1)          # (1, P + P // 4 + P // 16 + P // 64, D)
+        if f_scales is None:
+            f_scales = multiscale_tokens((h4, h8, h16, h32))
 
         q_t_offset = q_t.clone()                           # (1, N, D)
 

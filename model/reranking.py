@@ -8,7 +8,7 @@ import torchvision.transforms as T
 
 
 from utils.coord_utils import indices_to_coords
-from model.modules import DMSMHA_Block, MHA_Block
+from model.modules import DMSMHA_Block, MHA_Block, multiscale_tokens
 
 
 class Rerank_Module(nn.Module):
@@ -62,7 +62,7 @@ class Rerank_Module(nn.Module):
 
 
 
-    def forward(self, q_t, f4, f8, f16, f32, c_t):
+    def forward(self, q_t, f4, f8, f16, f32, c_t, f_scales=None):
         # :args q_t: (1, N_t, D)
         # :args f4: (1, P, D)
         # :args f8: (1, P // 4, D)
@@ -92,7 +92,8 @@ class Rerank_Module(nn.Module):
         p_patch_top_k_norm = p_patch_top_k_norm.view(1, N_t * K, 1, 2)              # (1, N_t * K, 1, 2)
         p_patch_top_k_norm = p_patch_top_k_norm.expand(-1, -1, self.num_level, -1)  # (1, N_t * K, 4, 2)
 
-        f_scales = torch.cat([f4, f8, f16, f32], dim=1)
+        if f_scales is None:
+            f_scales = multiscale_tokens((f4, f8, f16, f32))
 
         q_top_k = q_t.unsqueeze(2).expand(-1, -1, K, -1).reshape(1, N_t * K, D)  # (1, N_t * K, D)
 

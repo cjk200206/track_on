@@ -9,6 +9,14 @@ import torchvision.ops
 from mmcv.ops import MultiScaleDeformableAttention
 
 
+def multiscale_tokens(features):
+    """Share the input storage actually saved by autocast value projections."""
+    tokens = torch.cat(features, dim=1)
+    if tokens.dtype == torch.float32 and torch.is_autocast_enabled(tokens.device.type):
+        tokens = tokens.to(torch.get_autocast_dtype(tokens.device.type))
+    return tokens
+
+
 class MHA_Block(nn.Module):
     def __init__(self, hidden_size, num_heads, attn_drop=0.1, mlp_drop=0.1):
         super().__init__()
