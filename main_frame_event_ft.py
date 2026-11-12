@@ -4,6 +4,7 @@ Use --check-data for alignment previews and --max-steps for a short training run
 Use --gpus 0 1 or torchrun for DDP. --resume restores this entry's training state.
 With --resume, --config overrides saved settings; equivalent batch size is required.
 TensorBoard scalars are saved under each run's tensorboard/ directory.
+Startup indices are cached across runs; --rebuild-index forces a fresh scan.
 
 Examples:
     python main_frame_event_ft.py --check-data --sequences 0000 0020
@@ -20,6 +21,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from time import perf_counter
 
 import cv2
 import numpy as np
@@ -29,9 +31,9 @@ import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import ConcatDataset, DataLoader, DistributedSampler
 
-from dataset.event_kubric_rgb import build_sources
 from dataset.frame_event_erf import erf_source
-from dataset.frame_event_real import FrameEventReal, build_real_index, real_source_args
+from dataset.frame_event_real import FrameEventReal, real_source_args
+from dataset.frame_event_index import load_real_index, load_synthetic_index
 from dataset.frame_event_kubric import FrameEventKubric
 from dataset.frame_event_mixed import MixedFrameEventDataset, MixedFrameEventSampler, WeightedSourceSampler
 from model.loss import Loss_Function
@@ -126,7 +128,9 @@ def mixture_weights(args, epoch, batch_index, batches_per_epoch):
     return 1.0 - progress, 1.0 + progress
 
 
-def make_loaders(args, rank, world_size, run_dir, sequences=None, resume=False):
+def make_loaders(args, rank, world_size, run_dir, sequences=None, resume=False,
+                 index_cache_dir=None, rebuild_index=False):
+    index_cache_dir = index_cache_dir or Path(args.output_dir) / ".data_index_cache"
     multi_source = hasattr(args, "real_sources")
     mixed = getattr(args, "syn_real_training", False)
     options = ([real_source_args(args, source) for source in args.real_sources]
@@ -153,7 +157,7 @@ def make_loaders(args, rank, world_size, run_dir, sequences=None, resume=False):
                 raise ValueError(f"{source.name}: sequence split leaves no training sequences")
             permutation = np.random.default_rng(args.split_seed).permutation(sequence_names)
             val_names = set(permutation[:val_count].tolist())
-            records, summary = build_real_index(source, sequence_names)
+            records, summary = load_real_index(source, sequence_names, index_cache_dir, rebuild_index)
             for item in summary:
                 item["split"] = "val" if item["sequence"] in val_names else "train"
             split = {"train": [name for name in sequence_names if name not in val_names], "val": sorted(val_names)}
@@ -192,9 +196,7 @@ def make_loaders(args, rank, world_size, run_dir, sequences=None, resume=False):
     if mixed:
         sources = [None]
         if rank == 0:
-            paths, _, groups, weights = build_sources(args)
-            sources[0] = {"paths": [str(path.resolve()) for path in paths],
-                          "group_ids": groups, "group_weights": weights}
+            sources[0] = load_synthetic_index(args, index_cache_dir, rebuild_index)
             path = run_dir / "synthetic_index.json"
             if resume:
                 if json.loads(path.read_text()) != sources[0]:
@@ -612,6 +614,8 @@ def main():
     parser.add_argument("--max-steps", type=int, help="Stop after this many total optimizer attempts")
     parser.add_argument("--skip-eval", action="store_true")
     parser.add_argument("--output-dir")
+    parser.add_argument("--index-cache-dir", help="Shared index cache; defaults to output_dir/.data_index_cache")
+    parser.add_argument("--rebuild-index", action="store_true", help="Rebuild indices even if cached inputs match")
     parser.add_argument("--resume", help="Restore this entry's last.pt, including optimizer and progress")
     cli = parser.parse_args()
     if cli.max_steps is not None and cli.max_steps < 1:
@@ -694,17 +698,26 @@ def main():
         print(f"run directory: {run_dir}", flush=True)
     logger = FrameEventTensorBoard(args, run_dir, rank)
     try:
-        train_loader, val_loader, split = make_loaders(args, rank, world_size, run_dir, args.sequences, bool(cli.resume))
+        started = perf_counter()
+        train_loader, val_loader, split = make_loaders(
+            args, rank, world_size, run_dir, args.sequences, bool(cli.resume),
+            cli.index_cache_dir, cli.rebuild_index,
+        )
+        if rank == 0:
+            print(f"Data loaders ready ({perf_counter() - started:.2f}s)", flush=True)
         if cli.check_data:
             inspect_data(train_loader, run_dir)
             return
         from model.trackon import Track_On2
 
+        started = perf_counter()
         model = Track_On2(args).to(device)
         if not cli.resume:
             load_pretrained_weights(model, args.checkpoint_path)
         if dist.is_initialized():
             model = DistributedDataParallel(model, device_ids=[local_rank], find_unused_parameters=True)
+        if rank == 0:
+            print(f"Model ready ({perf_counter() - started:.2f}s)", flush=True)
         train(model, train_loader, val_loader, args, cli, device, rank, run_dir, split, logger)
     finally:
         logger.close()
