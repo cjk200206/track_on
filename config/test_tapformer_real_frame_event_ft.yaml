@@ -15,9 +15,14 @@ input_mode: frame_event
 # checkpoint: outputs/frame_event_erf_dsec_ft/20261108_190932_820367/best_pseudo.pt
 # output_dir: outputs/real_tapformer_frame_event_dsec_ft/20261108_190932_820367_local_support8
 
+# model_config: config/train_frame_event_erf_dsec_multifrequency_ft.yaml
+# checkpoint: outputs/frame_event_erf_dsec_multifrequency_ft/20261110_123648_908699/best_pseudo.pt
+# output_dir: outputs/real_tapformer_frame_event_multifreq/20261110_123648_908699_local_support8
+
 model_config: config/train_frame_event_erf_dsec_multifrequency_ft.yaml
-checkpoint: outputs/frame_event_erf_dsec_multifrequency_ft/20261110_123648_908699/best_pseudo.pt
-output_dir: outputs/real_tapformer_frame_event_multifreq/20261110_123648_908699_local_support8
+checkpoint: outputs/frame_event_erf_dsec_multifrequency_ft/20261111_185007_710163/best_pseudo.pt
+output_dir: outputs/real_tapformer_frame_event_multifreq/20261111_185007_710163_local_support8
+
 
 csv_filename: summary.csv
 
