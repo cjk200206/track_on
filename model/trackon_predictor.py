@@ -1,4 +1,5 @@
 import torch
+from copy import copy
 from model.adaptive_trackon import build_tracker
 import torch.nn.functional as F
 from utils.coord_utils import get_points_on_a_grid
@@ -14,6 +15,9 @@ class Predictor(torch.nn.Module):
         if model_args is None:
             model_args = self._default_args()
 
+        if getattr(model_args, "feature_distill", {}).get("enabled", False):
+            model_args = copy(model_args)
+            model_args.feature_distill = {**model_args.feature_distill, "enabled": False}
         self.model = build_tracker(model_args)
 
         if checkpoint_path is not None:

@@ -193,12 +193,23 @@ def _extract_state_dict(obj) -> dict:
 def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefixes=()):
     from model.event_faod import FAODEventFusion
     from model.event_faod_stride4 import FAODStride4EventFusion
+    from model.event_faod_preserve import FAODPreserveEventFusion
 
     raw = torch.load(checkpoint_path, map_location="cpu")
     state_dict = _strip_module_prefix(_extract_state_dict(raw))
 
+    if getattr(model, "distill_proj", None) is None:
+        state_dict = OrderedDict((key, value) for key, value in state_dict.items()
+                                 if not key.startswith("distill_proj."))
+    else:
+        extra_allowed_missing_prefixes += ("distill_proj.",)
+
     frontend = getattr(getattr(model, "backbone", None), "event_fusion", None)
     prefix = "backbone.event_fusion."
+    if isinstance(frontend, FAODPreserveEventFusion):
+        extra_allowed_missing_prefixes += tuple(prefix + name for name in (
+            "rgb8_proj.", "rgb8_gate.", "rgb4_proj.", "rgb4_gate.", "lstm.arrival_gates.",
+        ))
     if isinstance(frontend, FAODEventFusion) and any(key.startswith(prefix + "layers.") for key in state_dict):
         # Transfer the FE encoders and tracker; the new FAOD fusion starts fresh.
         state_dict = OrderedDict((key, value) for key, value in state_dict.items()

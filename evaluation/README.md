@@ -193,6 +193,77 @@ set it in the test config's `memory_policy` for streamed evaluation.
 The existing readers and writer are reused. CSV results record
 `long_memory_size` and `rgb_write_mode`.
 
+### FAOD RGB preservation (Step 1)
+
+`faod_preserve` keeps the stride-8 FAOD weights and adds arrival-aware alignment,
+RGB preservation gates at strides 8 and 4, and a zero-initialized RGB-arrival
+input to the LSTM. `rgb4_on_event_steps: true` enables the RGB4 path at all steps.
+At a new RGB arrival, `conv2d(1.5 * anchor8, align.deform.weight, padding=1)`
+retains the learned convolution without offsets or event modulation. Event steps
+reuse the original alignment. The original `faod` type remains the control.
+
+The independent configuration is `config/train_frame_event_faod_preserve_ft.yaml`.
+It starts from the synthetic FAOD checkpoint, uses 30 mixed fine-tuning epochs,
+and saves every five epochs alongside `best_pseudo.pt` and `last.pt`. Existing
+parameters use `3e-5`; new frontend parameters use `3e-4`, with 3% linear
+warmup followed by cosine decay.
+
+Training is started manually, after all four specification acceptance checks
+pass. Keep `bs * GPU_count * grad_accum_steps = 16` and 175 updates per epoch:
+
+```bash
+# Four GPUs; use the configuration's accumulation of four.
+python main_frame_event_ft.py --config config/train_frame_event_faod_preserve_ft.yaml --gpus 0 1 2 3
+# One GPU; preserve the same sample/update budget.
+python main_frame_event_ft.py --config config/train_frame_event_faod_preserve_ft.yaml --gpus 0 --grad-accum-steps 16
+```
+
+After training, set the run and chosen checkpoint in
+`config/test_tapformer_real_frame_event_faod_preserve.yaml`, then evaluate:
+
+```bash
+for k in 1 2 4; do
+    python -m evaluation.test_tapformer_real --config config/test_tapformer_real_frame_event_faod_preserve.yaml --rgb-keep-every "$k"
+done
+```
+
+The configuration disables video rendering and uses 24 recent plus 48 older
+RGB-time memories, local support radius 8, and the existing continuous-event
+caches. Record experiment results on the execution-specification Notion page.
+
+### Current-RGB feature distillation (Step 2)
+
+`config/train_frame_event_faod_preserve_distill_ft.yaml` starts Exp 2 from the
+same synthetic checkpoint with the same 30-epoch sample and update budget.
+The frozen teacher loads the official RGB adapter and projection weights from
+`checkpoints/trackon2_dinov3_checkpoint.pt`; the checkpoint omits frozen DINO
+weights, which are loaded from the configured local pretrained model. The
+teacher stays outside DDP in eval mode and never receives gradients.
+
+Only training samples return `teacher_video`: 24 clean current-time RGB frames,
+excluding warmup. Kubric reuses the student's geometry transform; ERF/DSEC
+teacher frames receive resize only. All 24 supervised times, including hidden
+RGB steps, receive dense pre-PE supervision at strides 4/8/16/32. Four training-only
+1x1 heads align channels, using the new-frontend learning rate. The loss is the
+weighted mean of cosine distance plus 0.2 Smooth-L1, with scale weights
+`[0.4, 0.3, 0.2, 0.1]`.
+
+```bash
+# One GPU, with the same effective batch as the four-GPU configuration.
+python main_frame_event_ft.py --config config/train_frame_event_faod_preserve_distill_ft.yaml --gpus 0 --grad-accum-steps 16
+```
+
+Distillation uses a fixed weight `lambda_distill=2.0`, reporting the raw
+distillation loss and weighted ratio in the training JSONL and TensorBoard.
+Both experiments start AMP at scale 1024. Distillation uses four-frame chunks,
+checkpointed projection losses and FPN computation, and DDP gradient bucket
+views to fit the tested 24 GiB GPU without reducing spatial or temporal coverage.
+
+For evaluation, set the run and checkpoint in
+`config/test_tapformer_real_frame_event_faod_preserve_distill.yaml` and run the
+same K=1/2/4 loop. Predictor omits the teacher and distillation heads entirely;
+loading the training checkpoint drops only `distill_proj.*` weights.
+
 ### Stride-4 FAOD
 
 `event_fusion_type: faod_stride4` runs RGB/event alignment, fusion and the

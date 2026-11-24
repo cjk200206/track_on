@@ -12,6 +12,17 @@ def build_ft_optimizer(model, args):
     parameters = [(name, parameter) for name, parameter in model.named_parameters()
                   if parameter.requires_grad]
     memory_lr = float(getattr(args, "memory_lr", args.lr))
+    new_frontend_lr = getattr(args, "new_frontend_lr", None)
+    if new_frontend_lr is not None:
+        prefixes = tuple("backbone.event_fusion." + name for name in (
+            "rgb8_proj.", "rgb8_gate.", "rgb4_proj.", "rgb4_gate.", "lstm.arrival_gates.",
+        )) + ("distill_proj.",)
+        groups = []
+        for is_new, lr in ((False, args.lr), (True, float(new_frontend_lr))):
+            selected = [parameter for name, parameter in parameters if name.startswith(prefixes) == is_new]
+            if selected:
+                groups.append({"params": selected, "lr": lr, "name": "new_frontend" if is_new else "existing"})
+        return torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd)
     if memory_lr == args.lr:
         return torch.optim.AdamW([parameter for _, parameter in parameters],
                                  lr=args.lr, weight_decay=args.wd)
@@ -57,7 +68,10 @@ def training_clip(batch, length):
     length = min(batch["video"].shape[1], max(length, int(first_query) + 2))
     temporal = {"video", "events", "tracks", "visibility", "label_valid",
                 "img_ifnew", "frame_indices", "timestamps_us"}
-    return {key: value[:, :length] if key in temporal else value for key, value in batch.items()}
+    result = {key: value[:, :length] if key in temporal else value for key, value in batch.items()}
+    if "teacher_video" in result:
+        result["teacher_video"] = result["teacher_video"][:, :length - prefix]
+    return result
 
 
 def supervised_clip(batch):

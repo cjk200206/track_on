@@ -4,6 +4,7 @@ import torch
 import torchvision
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 import torch
 
@@ -14,6 +15,7 @@ from model.reranking import Rerank_Module
 from model.trajectory_history import TrajectoryHistoryScorer, trajectory_entry
 from model.candidate_history import CandidateHistoryScorer
 from model.point_memory import PointMemory, RGBMemoryReader, read_memory, resize_time_embedding
+from model.feature_distillation import dense_feature_loss
 
 from utils.coord_utils import indices_to_coords
 
@@ -94,6 +96,11 @@ class Track_On2(nn.Module):
             raise ValueError("rgb_memory_size must be a nonnegative integer")
         self.rgb_memory_reader = (RGBMemoryReader(self.memory_attention, self.t_embedding, rgb_size, self.D)
                                   if rgb_size else None)
+        distill = getattr(args, "feature_distill", {})
+        self.distill_proj = (nn.ModuleList(nn.Conv2d(self.D, self.D, 1) for _ in range(4))
+                             if distill.get("enabled", False) else None)
+        self.distill_weights = tuple(distill.get("scale_weights", (0.4, 0.3, 0.2, 0.1)))
+        self.distill_chunk_size = int(distill.get("chunk_size", 8))
 
     @property
     def rgb_memory_size(self):
@@ -170,10 +177,11 @@ class Track_On2(nn.Module):
                       "P_candidates": positions}
         return patch, selected_offsets, visibility, uncertainty, None, candidates
 
-    def _backbone_features(self, video, events=None, img_ifnew=None, frontend_state=None):
+    def _backbone_features(self, video, events=None, img_ifnew=None, frontend_state=None, return_spatial=False):
         """Keep event arguments out of the RGB backbone's interface."""
         if isinstance(self.backbone, EventBackbone):
-            return self.backbone(video, events=events, img_ifnew=img_ifnew, frontend_state=frontend_state)
+            return self.backbone(video, events=events, img_ifnew=img_ifnew,
+                                 frontend_state=frontend_state, return_spatial=return_spatial)
         if events is not None:
             raise ValueError("events were provided, but event_channels is not configured")
         return self.backbone(video)
@@ -235,7 +243,7 @@ class Track_On2(nn.Module):
     
     # Multiscale ViT-Adapter
     def forward(self, video, queries, p_mask=0.1, events=None, img_ifnew=None,
-                warmup_steps=0, _state=None):
+                warmup_steps=0, _state=None, teacher_features=None):
         if warmup_steps:
             if not 0 < warmup_steps < video.shape[1]:
                 raise ValueError("warmup_steps must leave a nonempty supervised segment")
@@ -252,7 +260,7 @@ class Track_On2(nn.Module):
             return self.forward(video[:, warmup_steps:], queries, p_mask=p_mask,
                                 events=None if events is None else events[:, warmup_steps:],
                                 img_ifnew=None if img_ifnew is None else img_ifnew[:, warmup_steps:],
-                                _state=state)
+                                _state=state, teacher_features=teacher_features)
         # :args video: (B, T, 3, H_in, W_in) in range [0, 255]
         # :args gt_tracks: (B, T, N, 2) in range [0, H_in] and [0, W_in]
         # :args queries: (B, N, 3) where 3 is (t, x, y) in range [0, 255]
@@ -296,9 +304,16 @@ class Track_On2(nn.Module):
             if "frontend" not in _state:
                 _state["frontend"] = self.backbone.create_state()
             frontend_state = _state["frontend"]
-        f4, f8, f16, f32 = self._backbone_features(
-            video, events=events, img_ifnew=img_ifnew, frontend_state=frontend_state)
-        f_fused = self.fpn(f4, f8, f16, f32)                              # (B, T, P, D)
+        backbone_output = self._backbone_features(
+            video, events=events, img_ifnew=img_ifnew, frontend_state=frontend_state,
+            return_spatial=teacher_features is not None)
+        if teacher_features is not None:
+            backbone_output, spatial_features = backbone_output
+        f4, f8, f16, f32 = backbone_output
+        if teacher_features is not None and self.backbone.with_cp and self.training and torch.is_grad_enabled():
+            f_fused = checkpoint(self.fpn, f4, f8, f16, f32, use_reentrant=False)
+        else:
+            f_fused = self.fpn(f4, f8, f16, f32)                          # (B, T, P, D)
         # === === ===
 
         # === Sample query features from f_fused ===
@@ -432,6 +447,10 @@ class Track_On2(nn.Module):
         if C2 is not None:
             out["C2"] = C2
         out.update(candidate_outputs)
+        if teacher_features is not None:
+            out["distill_loss"] = dense_feature_loss(
+                self.distill_proj, spatial_features, teacher_features, self.distill_weights,
+                self.distill_chunk_size, self.backbone.with_cp)
         if _state is not None:
             _state.update(query_init=query_init, memories=memories, rgb_memories=rgb_memories)
 

@@ -220,6 +220,7 @@ def make_loaders(args, rank, world_size, run_dir, sequences=None, resume=False,
             warmup_steps=getattr(args, "warmup_steps", 0),
             warmup_fallback=getattr(args, "warmup_fallback", True),
             min_query_points=(args.N + 1) // 2 if min_query_points is None else min_query_points,
+            feature_distill=getattr(args, "feature_distill", {}).get("enabled", False),
         )
     if multi_source:
         ranges = {"synthetic": (len(train_set), len(synthetic_set))} if mixed else {}
@@ -369,9 +370,9 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
     # Register all originally trainable parameters before temporarily freezing FE.
     # DDP is also constructed before freezing, with dynamic unused-parameter detection.
     optimizer = build_ft_optimizer(raw_model, args)
-    scheduler = get_scheduler(args, optimizer, loader, warmup=False)
+    scheduler = get_scheduler(args, optimizer, loader, warmup=getattr(args, "warmup_ratio", 0) > 0)
     stages = MemoryTrainingSchedule(raw_model, args)
-    scaler = torch.GradScaler(enabled=args.amp)
+    scaler = torch.GradScaler(enabled=args.amp, init_scale=float(getattr(args, "amp_init_scale", 65536)))
     loss_fn = RealFineTuneLoss(args)
     mixed = getattr(args, "syn_real_training", False)
     synthetic_loss_fn = Loss_Function(args) if mixed else None
@@ -379,9 +380,18 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
     loss_names = synthetic_names if mixed else ("patch1", "patch2", "offset", "ranking", "topk_uncertainty")
     source_names = getattr(loader.dataset, "source_names", ())
     frequency_keys = getattr(loader.dataset, "frequency_keys", ())
+    world_size = dist.get_world_size() if dist.is_initialized() else 1
     start_epoch, start_batch, steps, best_error = 0, 0, 0, float("inf")
     successful_updates = 0
-    world_size = dist.get_world_size() if dist.is_initialized() else 1
+    distill_config = getattr(args, "feature_distill", {})
+    teacher = None
+    distill_weight = float(distill_config.get("lambda_distill", 2.0))
+    if distill_config.get("enabled", False):
+        from model.feature_distillation import FrozenRGBTeacher
+
+        # The frozen teacher is deliberately outside the student and DDP.
+        with torch.random.fork_rng(devices=[]):
+            teacher = FrozenRGBTeacher(args).to(device)
     if cli.resume:
         state = torch.load(cli.resume, map_location="cpu", weights_only=False)
         check_resume_config(state["config"], args)
@@ -451,9 +461,10 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
             sync = model.no_sync() if isinstance(model, DistributedDataParallel) and not update_now else nullcontext()
             with sync:
                 with torch.autocast("cuda", dtype=torch.float16, enabled=args.amp):
+                    teacher_features = teacher(batch["teacher_video"]) if teacher is not None else None
                     out = model(batch["video"], batch["queries"].clone(), events=batch["events"],
                                 img_ifnew=batch["img_ifnew"], p_mask=args.memory_mask_probability,
-                                warmup_steps=prefix)
+                                warmup_steps=prefix, teacher_features=teacher_features)
                     batch = supervised_clip(batch)
                     if synthetic:
                         parts = dict(zip(synthetic_names, synthetic_loss_fn(
@@ -463,6 +474,11 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
                         parts = loss_fn(out, batch)
                     raw_loss = sum(parts.values())
                     loss = (syn_weight if synthetic else real_weight) * raw_loss
+                    if teacher is not None:
+                        tracking_loss = loss
+                        distill_loss = out["distill_loss"]
+                        weighted_distill = distill_weight * distill_loss
+                        loss = tracking_loss + weighted_distill
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"Non-finite FT loss at epoch={epoch}, batch={batch_index}")
                 scaler.scale(loss / window_size).backward()
@@ -495,12 +511,17 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
                             frequency_values[index] = raw_loss.detach().float()
                             frequency_values[count + index] = 1
                 values.extend(frequency_values.unbind())
+            if teacher is not None:
+                values.extend((distill_loss.detach().float(), weighted_distill.detach().float(),
+                               tracking_loss.detach().float(), loss.new_tensor(distill_weight)))
             values.append(loss.new_tensor(float(prefix > 0)))
             values = torch.stack(values)
             window = values if window is None else window + values
             window_batches += 1
             next_batch = batch_index + 1
             del out, parts, loss, raw_loss, batch
+            if teacher is not None:
+                del teacher_features, distill_loss, weighted_distill, tracking_loss
             if not update_now:
                 continue
             scaler.unscale_(optimizer)
@@ -549,9 +570,17 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
                 mixture[f"{prefix}/warmup_fraction"] = (
                     means[metric_offset + 3 * count + index] / fraction if fraction else None)
             mixture.update(warmup_fraction=means[-1], cold_fraction=1 - means[-1])
+            distill_metrics = {}
+            if teacher is not None:
+                raw_distill, weighted, tracking, used_weight = means[-5:-1]
+                distill_metrics = {"distill_loss": raw_distill, "weighted_distill_loss": weighted,
+                                   "tracking_loss": tracking, "lambda_distill": used_weight,
+                                   "distill_tracking_ratio": weighted / max(tracking, 1e-8)}
             training_metrics = {**mixture, "successful_updates": successful_updates,
-                                "adaptation": int(phase == "adaptation"), "clip_length": clip_length,
-                                "memory_lr": optimizer.param_groups[-1]["lr"]}
+                                "adaptation": int(phase == "adaptation"), "clip_length": clip_length}
+            training_metrics.update(distill_metrics)
+            lr_name = "new_frontend_lr" if getattr(args, "new_frontend_lr", None) is not None else "memory_lr"
+            training_metrics[lr_name] = optimizer.param_groups[-1]["lr"]
             logger.training(steps, loss=means[0], components=components,
                             lr=optimizer.param_groups[0]["lr"], epoch=epoch + 1, grad_norm=norm,
                             optimizer_updated=updated, amp_scale=scaler.get_scale(), microbatches=window_size,
@@ -562,13 +591,18 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
                           "optimizer_updated": updated, "grad_norm_before_clip": float(norm),
                           "amp_scale": scaler.get_scale(), "phase": phase,
                           "successful_updates": successful_updates, "clip_length": clip_length}
+                record.update(distill_metrics)
+                if getattr(args, "new_frontend_lr", None) is not None:
+                    record["new_frontend_lr"] = optimizer.param_groups[-1]["lr"]
                 if mixture:
                     record["mixture"] = mixture
                 with (run_dir / "train_metrics.jsonl").open("a") as handle:
                     handle.write(json.dumps(record) + "\n")
                 mix_text = (f" syn_w={syn_weight:.4f} real_w={real_weight:.4f}"
                             f" real_fraction={mixture['real_fraction']:.2f}" if mixed else "")
-                print(f"epoch={epoch + 1} step={steps} loss={means[0]:.5f} lr={record['lr']:.8g}{mix_text}", flush=True)
+                distill_text = (f" distill={raw_distill:.4f} ratio={distill_metrics['distill_tracking_ratio']:.3f}"
+                                if teacher is not None else "")
+                print(f"epoch={epoch + 1} step={steps} loss={means[0]:.5f} lr={record['lr']:.8g}{mix_text}{distill_text}", flush=True)
             window, window_batches = None, 0
             if cli.max_steps is not None and steps >= cli.max_steps:
                 break
@@ -609,6 +643,7 @@ def main():
     parser.add_argument("--config", help="Defaults to config/train_frame_event_real_ft.yaml; "
                         "with --resume, defaults to the saved run_config.json")
     parser.add_argument("--gpus", nargs="+", type=int)
+    parser.add_argument("--grad-accum-steps", type=int, help="Override accumulation to preserve the effective batch across GPU counts")
     parser.add_argument("--sequences", nargs="+", help="Restrict data; use source/sequence with real_sources")
     parser.add_argument("--check-data", action="store_true")
     parser.add_argument("--max-steps", type=int, help="Stop after this many total optimizer attempts")
@@ -638,6 +673,8 @@ def main():
                     if cli.resume else None)
     config_path = cli.config or Path(__file__).resolve().parent / "config/train_frame_event_real_ft.yaml"
     args = argparse.Namespace(**saved_config) if saved_config is not None and cli.config is None else load_args_from_yaml(config_path)
+    if cli.grad_accum_steps is not None:
+        args.grad_accum_steps = cli.grad_accum_steps
     warmup = getattr(args, "warmup_steps", 0)
     if not isinstance(warmup, int) or warmup < 0:
         raise ValueError("warmup_steps must be a nonnegative integer")
@@ -664,7 +701,7 @@ def main():
             raise ValueError("updates_per_epoch must be a positive integer")
         for source in args.real_sources:
             real_source_args(args, source)
-    if args.event_fusion_type not in {"recurrent", "faod", "faod_stride4"} or args.event_channels != 10:
+    if args.event_fusion_type not in {"recurrent", "faod", "faod_stride4", "faod_preserve"} or args.event_channels != 10:
         raise ValueError("This entry expects a recurrent or FAOD 10-channel FE model")
     if (int(getattr(args, "adaptation_steps", 0)) < 0
             or not 2 <= int(getattr(args, "adaptation_T", args.T)) <= args.T
@@ -715,7 +752,8 @@ def main():
         if not cli.resume:
             load_pretrained_weights(model, args.checkpoint_path)
         if dist.is_initialized():
-            model = DistributedDataParallel(model, device_ids=[local_rank], find_unused_parameters=True)
+            model = DistributedDataParallel(model, device_ids=[local_rank], find_unused_parameters=True,
+                                             gradient_as_bucket_view=True)
         if rank == 0:
             print(f"Model ready ({perf_counter() - started:.2f}s)", flush=True)
         train(model, train_loader, val_loader, args, cli, device, rank, run_dir, split, logger)

@@ -285,6 +285,7 @@ class FrameEventReal(Dataset):
         self.strides = tuple(args.stride_weights)
         self.event_stride = event_stride
         self.photometric_augmentation = training and getattr(args, "photometric_augmentation", True)
+        self.feature_distill = training and getattr(args, "feature_distill", {}).get("enabled", False)
         self.temporal_blur = (getattr(args, "temporal_blur", {})
                               if self.photometric_augmentation and args.dataset == "erf" else {})
         if self.temporal_blur:
@@ -340,6 +341,7 @@ class FrameEventReal(Dataset):
         sequence = Path(args.root) / record["sequence"] / args.rgb_directory
         event_path = Path(args.event_roots[stride]) / f"{record['sequence']}.h5"
         transforms = sample_photometric_augmentation() if self.photometric_augmentation else ()
+        teacher_frames = []
         blur_frames = 1
         probability = self.temporal_blur.get("probability", 0.0)
         if probability > 0 and rng.random() < probability:
@@ -348,15 +350,20 @@ class FrameEventReal(Dataset):
                           if transform not in (_apply_gaussian_blur, _apply_motion_blur)]
         with h5py.File(event_path, "r") as cache:
             for step, event_row in enumerate(timing["event_rows"]):
-                if new_rgb[step]:
+                need_teacher = self.feature_distill and step >= timing["warmup_steps"]
+                raw_rgb = None
+                if need_teacher or new_rgb[step]:
                     path = sequence / timing["rgb_files"][step]
-                    rgb = cv2.imread(str(path), cv2.IMREAD_COLOR)
-                    if rgb is None or rgb.shape[:2] != tuple(record["image_size"]):
+                    raw_rgb = cv2.imread(str(path), cv2.IMREAD_COLOR)
+                    if raw_rgb is None or raw_rgb.shape[:2] != tuple(record["image_size"]):
                         raise ValueError(f"Unreadable RGB or changed image size: {path}")
-                    rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
+                    raw_rgb = cv2.cvtColor(raw_rgb, cv2.COLOR_BGR2RGB)
+                if need_teacher:
+                    teacher_frames.append(cv2.resize(raw_rgb, (width, height)).transpose(2, 0, 1))
+                if new_rgb[step]:
                     # Skip temporal blur at query initialization; held RGB is reused on event steps.
-                    rgb = (read_temporal_blur(path, rgb, blur_frames, (width, height))
-                           if blur_frames > 1 and step else cv2.resize(rgb, (width, height)))
+                    rgb = (read_temporal_blur(path, raw_rgb, blur_frames, (width, height))
+                           if blur_frames > 1 and step else cv2.resize(raw_rgb, (width, height)))
                     # Augment each arrival once; held RGB includes the same noise realization.
                     if self.photometric_augmentation:
                         rgb = apply_photometric_augmentation(rgb, transforms)
@@ -374,6 +381,8 @@ class FrameEventReal(Dataset):
             "frame_indices": torch.tensor(timing["frame_indices"]),
             "timestamps_us": torch.tensor(timing["timestamps_us"]),
         }
+        if self.feature_distill:
+            sample["teacher_video"] = torch.from_numpy(np.stack(teacher_frames)).float()
         if len(self.strides) > 1:
             sample["event_stride"] = torch.tensor(stride)
         if self.source_id is not None:

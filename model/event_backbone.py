@@ -7,11 +7,12 @@ from model.event_encoder import build_event_encoder
 from model.event_fusion import EventFeatureFusion
 from model.event_faod import FAODEventFusion, FAODState
 from model.event_faod_stride4 import FAODStride4EventFusion
+from model.event_faod_preserve import FAODPreserveEventFusion
 from model.event_motion import MotionEventFusion, MotionState
 from model.event_recurrent import RecurrentEventFusion, RecurrentState
 
 
-FUSION_TYPES = {"simple", "motion_pool", "motion_state", "recurrent", "recurrent_warp", "faod", "faod_stride4"}
+FUSION_TYPES = {"simple", "motion_pool", "motion_state", "recurrent", "recurrent_warp", "faod", "faod_stride4", "faod_preserve"}
 
 
 def build_backbone(args):
@@ -47,6 +48,10 @@ class EventBackbone(Backbone):
         self.recurrent_frontend = fusion_type in {"recurrent", "recurrent_warp"}
         if fusion_type == "faod":
             self.event_fusion = FAODEventFusion(event_channels, self.D, encoder=encoder)
+        elif fusion_type == "faod_preserve":
+            self.event_fusion = FAODPreserveEventFusion(
+                event_channels, self.D, encoder=encoder, with_cp=self.with_cp,
+                rgb4_on_event_steps=getattr(args, "rgb4_on_event_steps", True))
         elif fusion_type == "faod_stride4":
             self.event_fusion = FAODStride4EventFusion(
                 event_channels, self.D, encoder=encoder, with_cp=self.with_cp)
@@ -73,17 +78,17 @@ class EventBackbone(Backbone):
             return RecurrentState()
         return MotionState() if self.stateful_frontend else None
 
-    def forward(self, video, events=None, img_ifnew=None, frontend_state=None):
+    def forward(self, video, events=None, img_ifnew=None, frontend_state=None, return_spatial=False):
         batch, time, _, height, width = video.shape
         assert (height, width) == (self.H, self.W), "Input video size must match input_size"
         if self.stateful_frontend:
-            return self._stateful_features(video, events, img_ifnew, frontend_state)
+            return self._stateful_features(video, events, img_ifnew, frontend_state, return_spatial)
         features = self._add_position(self._encode_rgb(video.reshape(batch * time, 3, height, width)))
         if events is not None:
             features = self.event_fusion(features, events)
         return self._to_tokens(features, batch, time)
 
-    def _stateful_features(self, video, events, img_ifnew, frontend_state):
+    def _stateful_features(self, video, events, img_ifnew, frontend_state, return_spatial=False):
         """Encode each new RGB once; build current-grid features before adding PE."""
         batch, time, _, height, width = video.shape
         state = frontend_state if frontend_state is not None else self.create_state()
@@ -125,4 +130,5 @@ class EventBackbone(Backbone):
             torch.stack([step[scale] for step in steps], dim=1).flatten(0, 1)
             for scale in range(4)
         )
-        return self._to_tokens(self._add_position(features), batch, time)
+        tokens = self._to_tokens(self._add_position(features), batch, time)
+        return (tokens, features) if return_spatial else tokens

@@ -30,6 +30,7 @@ class FrameEventKubric(Dataset):
         warmup_steps=0,
         warmup_fallback=True,
         min_query_points=None,
+        feature_distill=False,
     ):
         self.root = Path(root)
         self.clip_length = clip_length
@@ -45,6 +46,7 @@ class FrameEventKubric(Dataset):
         self.warmup_steps = warmup_steps
         self.warmup_fallback = warmup_fallback
         self.min_query_points = num_points if min_query_points is None else min_query_points
+        self.feature_distill = feature_distill
         if not 1 <= self.min_query_points <= num_points:
             raise ValueError("min_query_points must be between 1 and num_points")
         if (len(self.spatial_scale_range) != 2 or not np.isfinite(self.spatial_scale_range).all()
@@ -186,10 +188,11 @@ class FrameEventKubric(Dataset):
 
         video = np.stack(frames)
         events = np.stack(event_maps).astype(np.float32, copy=False)
+        events[0] = 0  # No interval precedes this clip's RGB/query initialization.
         if events.shape[-1] != 10 or video.shape[1:3] != events.shape[1:3]:
             raise ValueError(f"{sequence}: expected aligned RGB and 10-channel time surfaces")
 
-        return {
+        sample = {
             "warmup_steps": torch.tensor(prefix),
             "video": self._transform_maps(video, transform),
             "events": self._transform_maps(events, transform),
@@ -198,3 +201,10 @@ class FrameEventKubric(Dataset):
             "img_ifnew": torch.tensor(new_frame, dtype=torch.bool),
             "frame_indices": torch.from_numpy(annotation_indices.copy()),
         }
+        if self.feature_distill:
+            current_frames = []
+            for annotation_index in annotation_indices[prefix:]:
+                with Image.open(sequence / "raw" / f"rgba_blur_{annotation_index:05d}.png") as image:
+                    current_frames.append(np.asarray(image.convert("RGB")))
+            sample["teacher_video"] = self._transform_maps(np.stack(current_frames), transform)
+        return sample
