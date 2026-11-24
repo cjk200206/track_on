@@ -2,8 +2,8 @@
 dataset_root: /remote-home/share/cjk/track_on/data/TAPFormer_Dataset
 input_mode: frame_event
 model_config: config/train_frame_event_adaptive.yaml
-checkpoint: outputs/frame_event_adaptive_ft/RUN/best_pseudo.pt
-output_dir: outputs/real_tapformer_frame_event_adaptive_ft/RUN
+checkpoint: outputs/frame_event_adaptive_ft/20261112_212911_081117/best_pseudo.pt
+output_dir: outputs/real_tapformer_frame_event_adaptive_ft/20261112_212911_081117
 csv_filename: summary.csv
 sequences:
   InivTAP:
@@ -27,11 +27,13 @@ event_dt:
 drivtap_gt_mode: downsample_even
 support_grid_size: 0
 local_support_radius: 8
-inference_memory_size: 28
+inference_memory_size: 73
 memory_policy:
   type: dual
   recent_size: 24
-  rgb_size: 4
+  long_size: 48
+  rgb_size: 1
+  rgb_write_mode: every_step  # Also write at event-only timestamps.
 device: cuda:0
 amp: true
 save_predictions: false

@@ -8,6 +8,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 class ResidualBlock(nn.Module):
@@ -70,8 +71,9 @@ class ETAPFeatureEncoder(nn.Module):
 class ETAPEventEncoder(nn.Module):
     """Pretrained ETAP fnet followed by a trainable 128 -> D projection."""
 
-    def __init__(self, event_channels, dim):
+    def __init__(self, event_channels, dim, with_cp=False):
         super().__init__()
+        self.with_cp = with_cp
         self.fnet = ETAPFeatureEncoder(event_channels)
         self.projection = nn.Conv2d(128, dim, 1)
 
@@ -84,4 +86,9 @@ class ETAPEventEncoder(nn.Module):
         self.fnet.load_state_dict(fnet_weights or weights, strict=True)
 
     def forward(self, events):
+        if self.with_cp and self.training and torch.is_grad_enabled():
+            return checkpoint(self._encode, events, use_reentrant=False)
+        return self._encode(events)
+
+    def _encode(self, events):
         return self.projection(self.fnet(events))

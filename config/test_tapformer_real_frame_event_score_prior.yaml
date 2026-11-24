@@ -1,0 +1,44 @@
+# Score-prior-only model; match the 20261111 real-data evaluation protocol.
+# The primary memory reads 24 recent queries plus 48 older RGB-time queries.
+dataset_root: /remote-home/share/cjk/track_on/data/TAPFormer_Dataset
+input_mode: frame_event
+model_config: config/train_frame_event_score_prior.yaml
+checkpoint: outputs/frame_event_score_prior_ft/20261115_021326_559111/best_pseudo.pt
+output_dir: outputs/real_tapformer_frame_event_score_prior_ft/20261115_021326_559111_local_support8
+csv_filename: summary.csv
+
+sequences:
+  InivTAP:
+    - ID_Fast_Fruit
+    - ID_Dark_Fruit
+    - ID_OverExp_Fruit
+    - ID_OverExp_Fruit2
+    - ID_Dynamic_Robot
+    - OD_Dynamic
+    - OD_Static
+    - OD_Basketball
+  DrivTAP:
+    - Day_Tunnel
+    - Day_Bridge
+    - Day_Fast
+    - Night_Road
+    - Night_Fast
+
+event_dt:
+  InivTAP: rgb_aligned_20ms_max6
+  DrivTAP: rgb_aligned_2
+drivtap_gt_mode: downsample_even
+support_grid_size: 0
+local_support_grid_size: 3
+local_support_radius: 8
+inference_memory_size: 72
+memory_policy:
+  type: recent_rgb
+  recent_size: 24
+  rgb_size: 48
+device: cuda:0
+amp: true
+save_predictions: false
+visualization:
+  enabled: true
+  show_events: true

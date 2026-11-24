@@ -19,6 +19,46 @@ from dataset.real_world_dataset import (
 )
 
 
+_SRGB_VALUES = np.arange(256, dtype=np.float32) / 255.0
+_SRGB_TO_LINEAR = np.where(_SRGB_VALUES <= 0.04045, _SRGB_VALUES / 12.92,
+                           ((_SRGB_VALUES + 0.055) / 1.055) ** 2.4)
+
+
+def read_temporal_blur(path, rgb, frames, size):
+    """Integrate past native RGB with four flow-interpolated samples per interval."""
+    index = int(path.stem)
+    count = min(frames, index + 1)
+    if count == 1:
+        return cv2.resize(rgb, size)
+    grid = np.stack(np.meshgrid(np.arange(size[0]), np.arange(size[1])), axis=-1).astype(np.float32)
+    total = np.zeros((*size[::-1], 3), dtype=np.float32)
+    flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
+    previous = previous_gray = None
+    for frame in range(index - count + 1, index + 1):
+        frame_path = path.with_name(f"{frame:0{len(path.stem)}d}{path.suffix}")
+        image = rgb if frame == index else cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
+        if image is None or image.shape != rgb.shape:
+            raise ValueError(f"Unreadable RGB or changed image size: {frame_path}")
+        if frame != index:
+            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        linear = cv2.resize(_SRGB_TO_LINEAR[image], size)
+        gray = cv2.resize(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY), size)
+        if previous is not None:
+            forward = flow.calc(previous_gray, gray, None)
+            backward = flow.calc(gray, previous_gray, None)
+            # Midpoint quadrature in time; both endpoint views fill the moving image.
+            for alpha in (0.125, 0.375, 0.625, 0.875):
+                left = cv2.remap(previous, grid - alpha * forward, None, cv2.INTER_LINEAR,
+                                 borderMode=cv2.BORDER_REFLECT101)
+                right = cv2.remap(linear, grid - (1 - alpha) * backward, None, cv2.INTER_LINEAR,
+                                  borderMode=cv2.BORDER_REFLECT101)
+                total += (1 - alpha) * left + alpha * right
+        previous, previous_gray = linear, gray
+    linear = total / (4 * (count - 1))
+    return 255.0 * np.where(linear <= 0.0031308, 12.92 * linear,
+                            1.055 * linear ** (1.0 / 2.4) - 0.055).clip(0.0, 1.0)
+
+
 def real_source_args(args, source):
     """Normalize single-frequency and probability-sampled real sources once."""
     kind = source["dataset"].lower()
@@ -245,6 +285,13 @@ class FrameEventReal(Dataset):
         self.strides = tuple(args.stride_weights)
         self.event_stride = event_stride
         self.photometric_augmentation = training and getattr(args, "photometric_augmentation", True)
+        self.temporal_blur = (getattr(args, "temporal_blur", {})
+                              if self.photometric_augmentation and args.dataset == "erf" else {})
+        if self.temporal_blur:
+            probability = self.temporal_blur.get("probability", 0.0)
+            frames = self.temporal_blur.get("frames", (3, 5, 7))
+            if not 0 <= probability <= 1 or not frames or any(not isinstance(n, int) or n < 2 for n in frames):
+                raise ValueError("temporal_blur needs probability in [0, 1] and frame counts >= 2")
         if not records:
             raise ValueError("No real clips survive trajectory screening")
 
@@ -293,6 +340,12 @@ class FrameEventReal(Dataset):
         sequence = Path(args.root) / record["sequence"] / args.rgb_directory
         event_path = Path(args.event_roots[stride]) / f"{record['sequence']}.h5"
         transforms = sample_photometric_augmentation() if self.photometric_augmentation else ()
+        blur_frames = 1
+        probability = self.temporal_blur.get("probability", 0.0)
+        if probability > 0 and rng.random() < probability:
+            blur_frames = int(rng.choice(self.temporal_blur.get("frames", (3, 5, 7))))
+            transforms = [(transform, parameters) for transform, parameters in transforms
+                          if transform not in (_apply_gaussian_blur, _apply_motion_blur)]
         with h5py.File(event_path, "r") as cache:
             for step, event_row in enumerate(timing["event_rows"]):
                 if new_rgb[step]:
@@ -300,7 +353,10 @@ class FrameEventReal(Dataset):
                     rgb = cv2.imread(str(path), cv2.IMREAD_COLOR)
                     if rgb is None or rgb.shape[:2] != tuple(record["image_size"]):
                         raise ValueError(f"Unreadable RGB or changed image size: {path}")
-                    rgb = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB), (width, height))
+                    rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
+                    # Skip temporal blur at query initialization; held RGB is reused on event steps.
+                    rgb = (read_temporal_blur(path, rgb, blur_frames, (width, height))
+                           if blur_frames > 1 and step else cv2.resize(rgb, (width, height)))
                     # Augment each arrival once; held RGB includes the same noise realization.
                     if self.photometric_augmentation:
                         rgb = apply_photometric_augmentation(rgb, transforms)

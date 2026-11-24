@@ -81,8 +81,8 @@ memory_mask_probability: 0.1
 # Synthetic 1,120 + ERF 1,120 + DSEC 560; ERF frequencies are sampled
 # independently using event_stride_weights. 175 attempts/epoch, 5,250 over 30 epochs.
 epoch_num: 30
-grad_accum_steps: 4
-# grad_accum_steps: 8
+# grad_accum_steps: 4
+grad_accum_steps: 8
 save_every: 15
 log_every: 20
 lr: 0.00003

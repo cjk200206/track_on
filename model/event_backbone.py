@@ -5,11 +5,13 @@ import torch
 from model.backbone import Backbone
 from model.event_encoder import build_event_encoder
 from model.event_fusion import EventFeatureFusion
+from model.event_faod import FAODEventFusion, FAODState
+from model.event_faod_stride4 import FAODStride4EventFusion
 from model.event_motion import MotionEventFusion, MotionState
 from model.event_recurrent import RecurrentEventFusion, RecurrentState
 
 
-FUSION_TYPES = {"simple", "motion_pool", "motion_state", "recurrent", "recurrent_warp"}
+FUSION_TYPES = {"simple", "motion_pool", "motion_state", "recurrent", "recurrent_warp", "faod", "faod_stride4"}
 
 
 def build_backbone(args):
@@ -25,7 +27,7 @@ def build_backbone(args):
 
 
 class EventBackbone(Backbone):
-    """Simple residuals, causal RGB warping, or recurrent content fusion."""
+    """RGB/event fusion with caller-owned streaming state."""
 
     def __init__(self, args):
         event_channels = getattr(args, "event_channels", 0)
@@ -39,10 +41,16 @@ class EventBackbone(Backbone):
             event_channels, self.D,
             name=getattr(args, "event_encoder", "simple"),
             pretrained_path=getattr(args, "event_pretrained_path", None),
+            with_cp=self.with_cp,
         )
         self.stateful_frontend = fusion_type != "simple"
         self.recurrent_frontend = fusion_type in {"recurrent", "recurrent_warp"}
-        if self.recurrent_frontend:
+        if fusion_type == "faod":
+            self.event_fusion = FAODEventFusion(event_channels, self.D, encoder=encoder)
+        elif fusion_type == "faod_stride4":
+            self.event_fusion = FAODStride4EventFusion(
+                event_channels, self.D, encoder=encoder, with_cp=self.with_cp)
+        elif self.recurrent_frontend:
             self.event_fusion = RecurrentEventFusion(
                 event_channels, self.D, encoder=encoder,
                 with_warp=fusion_type == "recurrent_warp",
@@ -59,6 +67,8 @@ class EventBackbone(Backbone):
             self.event_fusion = EventFeatureFusion(event_channels, self.D, encoder=encoder)
 
     def create_state(self):
+        if isinstance(self.event_fusion, FAODEventFusion):
+            return FAODState()
         if self.recurrent_frontend:
             return RecurrentState()
         return MotionState() if self.stateful_frontend else None

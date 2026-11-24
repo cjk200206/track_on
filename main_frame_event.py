@@ -590,7 +590,7 @@ def main():
         else:
             train_loader = make_loader(args, training=True, rank=rank, world_size=world_size)
             if world_size > 1:
-                model = DistributedDataParallel(model, device_ids=[local_rank], find_unused_parameters=False)
+                model = DistributedDataParallel(model, device_ids=[local_rank], find_unused_parameters=True)
             if hasattr(args, "epoch_num") and not cli.overfit_one_batch:
                 val_loader = make_loader(args, training=False, rank=rank, world_size=world_size) if not cli.skip_eval else None
                 train_full(model, train_loader, val_loader, args, device, rank, logger,

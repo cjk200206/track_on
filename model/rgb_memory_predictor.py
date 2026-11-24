@@ -8,7 +8,10 @@ from model.trackon_predictor import Predictor
 
 
 class RGBMemoryPredictor(Predictor):
-    """Read [older RGB entries, recent entries], oldest first in each queue."""
+    """Split the primary bank into older RGB-time queries and recent entries.
+
+    A dual model's independent RGB bank remains managed by Predictor.
+    """
 
     def __init__(self, model_args=None, checkpoint_path=None, support_grid_size=20,
                  recent_size=24, rgb_size=48):
@@ -19,10 +22,8 @@ class RGBMemoryPredictor(Predictor):
         self.recent_size = recent_size
         self.rgb_size = rgb_size
         super().__init__(model_args, checkpoint_path, support_grid_size)
-        if self.model.rgb_memory_size:
-            raise ValueError("The legacy recent_rgb policy cannot wrap a dual-memory model")
         if self.model.M != recent_size + rgb_size:
-            raise ValueError("recent_size + rgb_size must equal inference memory size")
+            raise ValueError("recent_size + rgb_size must equal the primary memory size")
 
     def reset(self):
         super().reset()

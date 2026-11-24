@@ -53,11 +53,16 @@ def load_config(path):
     return config
 
 
-def local_support_points(queries, frame_size, input_size, radius):
-    """Sample eight neighbors per query; radius is in model-input pixels."""
+def local_support_points(queries, frame_size, input_size, radius, grid_size=3):
+    """Sample a centered grid without its query; radius is in model-input pixels."""
+    if type(grid_size) is not int or grid_size < 3 or grid_size % 2 == 0:
+        raise ValueError("local_support_grid_size must be an odd integer >= 3")
     h, w = frame_size
-    offsets = queries.new_tensor([(x, y) for y in (-1, 0, 1) for x in (-1, 0, 1)
+    half = grid_size // 2
+    offsets = queries.new_tensor([(x, y) for y in range(-half, half + 1)
+                                  for x in range(-half, half + 1)
                                   if x != 0 or y != 0])
+    offsets /= half
     offsets *= queries.new_tensor([radius * w / input_size[1], radius * h / input_size[0]])
     points = (queries[:, None] + offsets).reshape(-1, 2)
     valid = ((points[:, 0] >= 0) & (points[:, 0] < w)
@@ -66,26 +71,36 @@ def local_support_points(queries, frame_size, input_size, radius):
 
 
 def resolve_memory_policy(config, memory_size):
-    """Keep legacy FIFO unless a valid recent/RGB split is explicitly enabled."""
+    """Resolve the primary history split and independent RGB write schedule."""
     policy = config.get("memory_policy", {})
     if not isinstance(policy, dict):
         raise ValueError("memory_policy must be a mapping")
     kind = policy.get("type", "fifo")
     if kind == "fifo":
-        return dict(type=kind, recent_size=memory_size, rgb_size=0)
+        return dict(type=kind, recent_size=memory_size, long_size=0, rgb_size=0,
+                    rgb_write_mode="rgb_only")
     if kind not in {"recent_rgb", "dual"}:
         raise ValueError("memory_policy.type must be fifo, recent_rgb or dual")
     recent_size = policy.get("recent_size", 24)
+    long_size = policy.get("long_size", 0)
     rgb_size = policy.get("rgb_size", 48)
+    rgb_write_mode = policy.get("rgb_write_mode", "rgb_only")
     if type(recent_size) is not int or recent_size < 1:
         raise ValueError("memory_policy.recent_size must be a positive integer")
     if type(rgb_size) is not int or rgb_size < 0:
         raise ValueError("memory_policy.rgb_size must be a nonnegative integer")
-    if recent_size + rgb_size != memory_size:
+    if type(long_size) is not int or long_size < 0:
+        raise ValueError("memory_policy.long_size must be a nonnegative integer")
+    if rgb_write_mode not in {"rgb_only", "every_step"}:
+        raise ValueError("memory_policy.rgb_write_mode must be rgb_only or every_step")
+    if kind != "dual" and (long_size or rgb_write_mode != "rgb_only"):
+        raise ValueError("long_size and rgb_write_mode require the dual policy")
+    if recent_size + long_size + rgb_size != memory_size:
         raise ValueError("memory_policy sizes must sum to inference_memory_size")
     if kind == "dual" and rgb_size == 0:
         raise ValueError("The dual policy requires a positive RGB memory size")
-    return dict(type=kind, recent_size=recent_size, rgb_size=rgb_size)
+    return dict(type=kind, recent_size=recent_size, long_size=long_size,
+                rgb_size=rgb_size, rgb_write_mode=rgb_write_mode)
 
 
 class MemoryDiagnostic:
@@ -159,7 +174,8 @@ class MemoryDiagnostic:
 
 @torch.no_grad()
 def predict_sequence(predictor, sequence, device, support_grid_size, amp, event_stream=None,
-                     local_support_radius=0, rgb_keep_every=1, input_stats=None, diagnostic=None):
+                     local_support_radius=0, rgb_keep_every=1, input_stats=None, diagnostic=None,
+                     local_support_grid_size=3):
     """Stream RGB/event steps, retaining predictions at annotated RGB times."""
     predictor.reset()
     if support_grid_size < 0 or local_support_radius < 0:
@@ -210,7 +226,7 @@ def predict_sequence(predictor, sequence, device, support_grid_size, amp, event_
             queries = torch.from_numpy(np.asarray(query_xy, dtype=np.float32).copy()).to(device)
             if local_support_radius > 0:
                 local = local_support_points(queries, (h, w), predictor.model.input_size,
-                                             local_support_radius)
+                                             local_support_radius, local_support_grid_size)
                 queries = torch.cat((queries, local), dim=0)
             if support_grid_size > 0:
                 grid = get_points_on_a_grid(support_grid_size, (h, w), device).squeeze(0)
@@ -278,10 +294,12 @@ def tracking_metrics(sequence, tracks, visible, frame_indices=None):
 
 
 def evaluate_sequence(predictor, sequence, device, support_grid_size, amp, event_stream=None,
-                      local_support_radius=0, rgb_keep_every=1, input_stats=None):
+                      local_support_radius=0, rgb_keep_every=1, input_stats=None,
+                      local_support_grid_size=3):
     tracks, visible, seconds_per_frame = predict_sequence(
         predictor, sequence, device, support_grid_size, amp, event_stream, local_support_radius,
         rgb_keep_every, input_stats,
+        local_support_grid_size=local_support_grid_size,
     )
     return tracking_metrics(sequence, tracks, visible), seconds_per_frame, tracks, visible
 
@@ -403,6 +421,7 @@ def run_memory_diagnostics(predictor, config, sequence_name, device, output_dir,
                         predictor, sequence, device, int(config.get("support_grid_size", 20)),
                         bool(config.get("amp", True)), stream,
                         local_support_radius=float(config.get("local_support_radius", 0)),
+                        local_support_grid_size=config.get("local_support_grid_size", 3),
                         diagnostic=diagnostic,
                     )
                 finally:
@@ -492,9 +511,11 @@ def main():
     memory_policy = resolve_memory_policy(config, memory_size)
     if (memory_policy["type"] == "dual") != dual_memory:
         raise ValueError("The dual inference policy requires a matching dual-memory model_config")
-    model_args.M_i = memory_policy["recent_size"] if dual_memory else memory_size
+    model_args.M_i = (memory_policy["recent_size"] + memory_policy["long_size"]
+                      if dual_memory else memory_size)
     if dual_memory:
         model_args.rgb_memory_size_i = memory_policy["rgb_size"]
+        model_args.rgb_write_mode = memory_policy["rgb_write_mode"]
     if config.get("input_mode", "rgb") == "frame_event" and not getattr(model_args, "event_channels", 0):
         raise ValueError("frame_event input requires model_config with event_channels")
     if getattr(model_args, "vit_pretrained_path", None):
@@ -504,6 +525,10 @@ def main():
     if memory_policy["type"] == "recent_rgb":
         predictor_type = RGBMemoryPredictor
         memory_kwargs = {key: memory_policy[key] for key in ("recent_size", "rgb_size")}
+    elif dual_memory and memory_policy["long_size"]:
+        predictor_type = RGBMemoryPredictor
+        memory_kwargs = dict(recent_size=memory_policy["recent_size"],
+                             rgb_size=memory_policy["long_size"])
     predictor = predictor_type(
         model_args,
         checkpoint_path=str(resolve_path(config["checkpoint"])),
@@ -512,7 +537,9 @@ def main():
     ).to(device).eval()
     memory_metadata = dict(memory_policy=memory_policy["type"],
                            recent_memory_size=memory_policy["recent_size"],
+                           long_memory_size=memory_policy["long_size"],
                            rgb_memory_size=memory_policy["rgb_size"],
+                           rgb_write_mode=memory_policy["rgb_write_mode"],
                            inference_memory_size=memory_size)
     print(f"Memory policy: {memory_metadata}", flush=True)
 
@@ -563,6 +590,7 @@ def main():
                 predictor, sequence, device, int(config.get("support_grid_size", 20)),
                 bool(config.get("amp", True)), event_stream,
                 local_support_radius=float(config.get("local_support_radius", 0)),
+                local_support_grid_size=config.get("local_support_grid_size", 3),
                 rgb_keep_every=rgb_keep_every, input_stats=input_stats,
             )
             row = {"sequence": name, "frames": len(sequence.image_paths),
@@ -571,6 +599,7 @@ def main():
             row.update(support_grid_size=int(config.get("support_grid_size", 20)),
                        memory_policy=dict(memory_policy), inference_memory_size=memory_size,
                        local_support_radius=float(config.get("local_support_radius", 0)),
+                       local_support_grid_size=config.get("local_support_grid_size", 3),
                        support_points=predictor.N - sequence.tracks.shape[1],
                        peak_memory_mb=(torch.cuda.max_memory_allocated(device) / 1024 ** 2
                                        if device.type == "cuda" else 0.0))

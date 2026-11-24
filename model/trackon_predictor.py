@@ -34,6 +34,7 @@ class Predictor(torch.nn.Module):
 
         self.delta_v = model_args.delta_v
         self.support_grid_size = support_grid_size
+        self.rgb_write_mode = self.model.rgb_write_mode
 
         self.reset()
 
@@ -188,7 +189,8 @@ class Predictor(torch.nn.Module):
 
         entry = (trajectory_entry(p, v_logit, u_logit, (H, W)) if self.model.uses_history else None)
         # Update active points only; unused capacity stays empty for future queries.
-        for bank, write in ((self.memory, True), (self.rgb_memory, new_rgb)):
+        write_rgb = new_rgb or self.rgb_write_mode == "every_step"
+        for bank, write in ((self.memory, True), (self.rgb_memory, write_rgb)):
             if bank is not None and write:
                 value = q_new
                 if bank is self.rgb_memory:

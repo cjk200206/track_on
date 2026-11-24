@@ -5,10 +5,10 @@ import torch.nn as nn
 from model.etap_encoder import ETAPEventEncoder
 
 
-def build_event_encoder(event_channels, dim, name="simple", pretrained_path=None):
+def build_event_encoder(event_channels, dim, name="simple", pretrained_path=None, with_cp=False):
     """Add future backbone adapters here; keep fusion and tracking unchanged."""
     if name == "etap":
-        encoder = ETAPEventEncoder(event_channels, dim)
+        encoder = ETAPEventEncoder(event_channels, dim, with_cp=with_cp)
         if pretrained_path is not None:
             encoder.load_pretrained(pretrained_path)
         return encoder

@@ -25,6 +25,9 @@ class Track_On2(nn.Module):
         self.K = args.K                  # Top-K regions for re-ranking                 
         self.D = args.D                  # Feature dimension    
         self.M = args.M                  # Memory size
+        self.rgb_write_mode = getattr(args, "rgb_write_mode", "rgb_only")
+        if self.rgb_write_mode not in {"rgb_only", "every_step"}:
+            raise ValueError("rgb_write_mode must be rgb_only or every_step")
         
         self.decoder_layer_num = args.decoder_layer_num     # Decoder layer num
         # === === ===
@@ -407,7 +410,7 @@ class Track_On2(nn.Module):
                 entry = (trajectory_entry(p_patch[0] + o[-1], v_logit, u_logit, self.input_size)
                          if self.uses_history else None)
                 memories[b] = memories[b].append(q_t[0], entry, available_queries)
-                if rgb_memories is not None and rgb_arrivals[b, t]:
+                if rgb_memories is not None and (self.rgb_write_mode == "every_step" or rgb_arrivals[b, t]):
                     value = self._rgb_memory_value(
                         query_init[b, available_queries], q_t[0],
                         (f4_t, f8_t, f16_t, f32_t), p_patch[0] + o[-1], f_scales=f_scales)

@@ -116,11 +116,13 @@ its sequence metrics. Results are written to `output_dir/summary.json`; set
 `save_predictions: true` to also save per-sequence NPZ predictions.
 
 `support_grid_size: S` adds an `S × S` global grid at the first frame (zero
-disables it). Optional `local_support_radius: R` adds the eight neighbors of a
-3 × 3 grid around each original query, with offsets `-R, 0, R` in model-input
-pixels, scaled to the original image. Out-of-bounds neighbors are dropped;
-the default radius is zero. All support points are tracked throughout the
-sequence, while only original queries are scored. JSON sequence rows also
+disables it). Optional `local_support_radius: R` adds a local grid around each
+original query. `local_support_grid_size: G` is an odd integer >= 3 (default 3);
+each axis has G evenly spaced offsets from -R to R in model-input pixels,
+scaled to the original image. The center is excluded and out-of-bounds neighbors
+are dropped. For example, G=5 and R=2 adds 24 neighbors with axis offsets
+`-2, -1, 0, 1, 2`; the default radius is zero. All support points are tracked
+throughout the sequence, while only original queries are scored. JSON sequence rows also
 record the sampling settings, actual support count, and peak allocated CUDA
 memory in MiB.
 
@@ -161,6 +163,62 @@ Use distinct output directories for different policies to preserve results.
 JSON sequence rows record `memory_policy` and `inference_memory_size`; CSV rows
 also include `memory_policy`, `recent_memory_size`, `rgb_memory_size`, and
 `inference_memory_size` for both sequences and dataset means.
+
+### Long/short history with independent RGB memory
+
+Dual-memory checkpoints can use the same RGB-time promotion rule inside their
+primary reader, alongside the independent local-appearance reader:
+
+```yaml
+inference_memory_size: 76
+memory_policy:
+  type: dual
+  recent_size: 24
+  long_size: 48
+  rgb_size: 4
+  rgb_write_mode: rgb_only
+```
+
+The primary reader sees `[48 older RGB-time queries, 24 recent queries]`;
+the independent reader keeps four local-writer outputs. `long_size` defaults
+to zero. The three sizes must sum to `inference_memory_size`.
+
+`rgb_write_mode: rgb_only` preserves writing only at new RGB arrivals.
+Use `every_step` to also write at intermediate event timestamps, sampling the
+current fused features at the current prediction with the same local writer.
+The independent queue still has four slots, so it covers a shorter time span.
+`long_size` affects inference only. Set `rgb_write_mode` in the training config
+to control writes in both the no-gradient warmup and supervised segments;
+set it in the test config's `memory_policy` for streamed evaluation.
+The existing readers and writer are reused. CSV results record
+`long_memory_size` and `rgb_write_mode`.
+
+### Stride-4 FAOD
+
+`event_fusion_type: faod_stride4` runs RGB/event alignment, fusion and the
+ConvLSTM at stride 4. It refines the stride-4 state with current event features,
+then downsamples to produce the stride-8/16/32 outputs used by the existing FPN.
+The original `faod` type still runs at stride 8.
+
+With `grad_checkpoint: true`, stride-4 training recomputes each frontend step
+during backward instead of retaining its internal activations. RGB and LSTM
+state updates stay outside recomputation; gradients still span the full
+supervised segment. Evaluation and no-gradient warmup use the direct path.
+
+Independent configurations:
+
+- `config/train_frame_event_faod_stride4.yaml`: synthetic training with the
+  existing budget; optionally set `checkpoint_path` to a trained FAOD checkpoint.
+- `config/train_frame_event_faod_stride4_ft.yaml`: mixed fine-tuning, initially
+  loading the stride-8 synthetic FAOD checkpoint. To fine-tune a trained stride-4
+  model, set `checkpoint_path` to its synthetic `best.pt`.
+- `config/test_tapformer_real_frame_event_faod_stride4.yaml`: replace `RUN` with
+  the stride-4 fine-tuning run, then use the normal evaluation command.
+
+Loading stride-8 FAOD weights into this variant renames `event_down` to `down8`:
+the same convolution initializes the output downsampler. All other parameter
+names and shapes are retained. This is weight initialization; use `--resume`
+only with a checkpoint from the same model type. Outputs use separate directories.
 
 ### EDS and EC feature tracking
 

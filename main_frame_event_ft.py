@@ -664,8 +664,8 @@ def main():
             raise ValueError("updates_per_epoch must be a positive integer")
         for source in args.real_sources:
             real_source_args(args, source)
-    if args.event_fusion_type != "recurrent" or args.event_channels != 10:
-        raise ValueError("This entry expects the recurrent 10-channel FE model")
+    if args.event_fusion_type not in {"recurrent", "faod", "faod_stride4"} or args.event_channels != 10:
+        raise ValueError("This entry expects a recurrent or FAOD 10-channel FE model")
     if (int(getattr(args, "adaptation_steps", 0)) < 0
             or not 2 <= int(getattr(args, "adaptation_T", args.T)) <= args.T
             or not math.isfinite(float(getattr(args, "memory_lr", args.lr)))
