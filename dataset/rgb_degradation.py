@@ -40,10 +40,8 @@ class RGBDegradation:
                 self.hard[int(steps[index])] = int(rng.choice(3))
 
     def __call__(self, rgb, step, read_previous=None):
-        if step == 0:
-            return rgb
         rng = self.rng
-        kind = self.hard.get(step)
+        kind = None if step == 0 else self.hard.get(step)
         image = rgb.astype(np.float32, copy=True)
         if kind == 0:
             if read_previous is not None:
