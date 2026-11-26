@@ -15,6 +15,7 @@ Examples:
 import argparse
 from contextlib import nullcontext
 from datetime import datetime, timedelta
+from functools import partial
 import json
 import math
 import os
@@ -221,6 +222,8 @@ def make_loaders(args, rank, world_size, run_dir, sequences=None, resume=False,
             warmup_fallback=getattr(args, "warmup_fallback", True),
             min_query_points=(args.N + 1) // 2 if min_query_points is None else min_query_points,
             feature_distill=getattr(args, "feature_distill", {}).get("enabled", False),
+            frame_interval_weights=getattr(args, "synthetic_frame_interval_weights", None),
+            rgb_degradation=getattr(args, "rgb_degradation", None),
         )
     if multi_source:
         ranges = {"synthetic": (len(train_set), len(synthetic_set))} if mixed else {}
@@ -387,11 +390,17 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
     teacher = None
     distill_weight = float(distill_config.get("lambda_distill", 2.0))
     if distill_config.get("enabled", False):
-        from model.feature_distillation import FrozenRGBTeacher
+        from model.feature_distillation import FrozenRGBTeacher, encode_rgb_teacher
 
-        # The frozen teacher is deliberately outside the student and DDP.
-        with torch.random.fork_rng(devices=[]):
-            teacher = FrozenRGBTeacher(args).to(device)
+        if distill_config.get("teacher_mode", "checkpoint") == "shared_frozen":
+            if not getattr(args, "freeze_rgb_tracker", False):
+                raise ValueError("shared_frozen teacher requires freeze_rgb_tracker")
+            teacher = partial(encode_rgb_teacher, raw_model.backbone,
+                              chunk_size=int(distill_config.get("chunk_size", 4)))
+        else:
+            # The independent frozen teacher stays outside the student and DDP.
+            with torch.random.fork_rng(devices=[]):
+                teacher = FrozenRGBTeacher(args).to(device)
     if cli.resume:
         state = torch.load(cli.resume, map_location="cpu", weights_only=False)
         check_resume_config(state["config"], args)
@@ -479,6 +488,8 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
                         distill_loss = out["distill_loss"]
                         weighted_distill = distill_weight * distill_loss
                         loss = tracking_loss + weighted_distill
+                    if "flow_tv_loss" in out:
+                        loss = loss + float(getattr(args, "lambda_flow_tv", 0.01)) * out["flow_tv_loss"]
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"Non-finite FT loss at epoch={epoch}, batch={batch_index}")
                 scaler.scale(loss / window_size).backward()
@@ -511,6 +522,8 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
                             frequency_values[index] = raw_loss.detach().float()
                             frequency_values[count + index] = 1
                 values.extend(frequency_values.unbind())
+            if args.event_fusion_type == "fspu":
+                values.append(out.get("flow_tv_loss", loss.new_zeros(())).detach().float())
             if teacher is not None:
                 values.extend((distill_loss.detach().float(), weighted_distill.detach().float(),
                                tracking_loss.detach().float(), loss.new_tensor(distill_weight)))
@@ -579,6 +592,8 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
             training_metrics = {**mixture, "successful_updates": successful_updates,
                                 "adaptation": int(phase == "adaptation"), "clip_length": clip_length}
             training_metrics.update(distill_metrics)
+            if args.event_fusion_type == "fspu":
+                training_metrics["flow_tv_loss"] = means[metric_offset + 4 * len(frequency_keys)]
             lr_name = "new_frontend_lr" if getattr(args, "new_frontend_lr", None) is not None else "memory_lr"
             training_metrics[lr_name] = optimizer.param_groups[-1]["lr"]
             logger.training(steps, loss=means[0], components=components,
@@ -592,6 +607,8 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
                           "amp_scale": scaler.get_scale(), "phase": phase,
                           "successful_updates": successful_updates, "clip_length": clip_length}
                 record.update(distill_metrics)
+                if args.event_fusion_type == "fspu":
+                    record["flow_tv_loss"] = training_metrics["flow_tv_loss"]
                 if getattr(args, "new_frontend_lr", None) is not None:
                     record["new_frontend_lr"] = optimizer.param_groups[-1]["lr"]
                 if mixture:
@@ -682,8 +699,12 @@ def main():
         raise ValueError("Warm/cold variable-length samples require bs=1; use gradient accumulation")
     # JSON stores mapping keys as strings; keep checkpoint/config comparisons stable.
     for source in getattr(args, "real_sources", ()):
-        if "event_stride_weights" in source:
-            source["event_stride_weights"] = {str(key): value for key, value in source["event_stride_weights"].items()}
+        for name in ("event_stride_weights", "rgb_drop_stride_weights"):
+            if name in source:
+                source[name] = {str(key): value for key, value in source[name].items()}
+    if hasattr(args, "synthetic_frame_interval_weights"):
+        args.synthetic_frame_interval_weights = {str(key): value for key, value
+                                                 in args.synthetic_frame_interval_weights.items()}
     args.sequences = (sorted(cli.sequences) if cli.sequences else
                       saved_config.get("sequences") if saved_config is not None else None)
     if saved_config is not None:
@@ -701,8 +722,8 @@ def main():
             raise ValueError("updates_per_epoch must be a positive integer")
         for source in args.real_sources:
             real_source_args(args, source)
-    if args.event_fusion_type not in {"recurrent", "faod", "faod_stride4", "faod_preserve"} or args.event_channels != 10:
-        raise ValueError("This entry expects a recurrent or FAOD 10-channel FE model")
+    if args.event_fusion_type not in {"recurrent", "faod", "faod_stride4", "faod_preserve", "fspu"} or args.event_channels != 10:
+        raise ValueError("This entry expects a recurrent, FAOD or FSPU 10-channel FE model")
     if (int(getattr(args, "adaptation_steps", 0)) < 0
             or not 2 <= int(getattr(args, "adaptation_T", args.T)) <= args.T
             or not math.isfinite(float(getattr(args, "memory_lr", args.lr)))

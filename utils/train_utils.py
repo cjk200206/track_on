@@ -123,7 +123,8 @@ def get_scheduler(args, optimizer, train_loader, constant=False, warmup=False):
         if steps < 1:
             raise ValueError("Training must have at least one step after warmup")
 
-        linear_scheduler = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=1e-5, total_iters=warmup_steps)
+        linear_scheduler = torch.optim.lr_scheduler.LinearLR(
+            optimizer, start_factor=float(getattr(args, "warmup_start_factor", 1e-5)), total_iters=warmup_steps)
         cosine_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=steps)
         scheduler = torch.optim.lr_scheduler.SequentialLR(optimizer, schedulers=[linear_scheduler, cosine_scheduler], milestones=[warmup_steps])
     else:
@@ -192,6 +193,7 @@ def _extract_state_dict(obj) -> dict:
 
 def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefixes=()):
     from model.event_faod import FAODEventFusion
+    from model.event_fspu import FSPUEventFusion
     from model.event_faod_stride4 import FAODStride4EventFusion
     from model.event_faod_preserve import FAODPreserveEventFusion
 
@@ -206,6 +208,8 @@ def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefix
 
     frontend = getattr(getattr(model, "backbone", None), "event_fusion", None)
     prefix = "backbone.event_fusion."
+    if isinstance(frontend, FSPUEventFusion):
+        extra_allowed_missing_prefixes += (prefix,)
     if isinstance(frontend, FAODPreserveEventFusion):
         extra_allowed_missing_prefixes += tuple(prefix + name for name in (
             "rgb8_proj.", "rgb8_gate.", "rgb4_proj.", "rgb4_gate.", "lstm.arrival_gates.",

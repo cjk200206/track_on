@@ -8,6 +8,8 @@ import torch
 from PIL import Image
 from torch.utils.data import Dataset
 
+from dataset.rgb_degradation import RGBDegradation
+
 
 class FrameEventKubric(Dataset):
     """One event interval per step, aligned with annotation time index i + 1."""
@@ -31,6 +33,8 @@ class FrameEventKubric(Dataset):
         warmup_fallback=True,
         min_query_points=None,
         feature_distill=False,
+        frame_interval_weights=None,
+        rgb_degradation=None,
     ):
         self.root = Path(root)
         self.clip_length = clip_length
@@ -47,6 +51,8 @@ class FrameEventKubric(Dataset):
         self.warmup_fallback = warmup_fallback
         self.min_query_points = num_points if min_query_points is None else min_query_points
         self.feature_distill = feature_distill
+        self.frame_interval_weights = frame_interval_weights
+        self.rgb_degradation = rgb_degradation if training else None
         if not 1 <= self.min_query_points <= num_points:
             raise ValueError("min_query_points must be between 1 and num_points")
         if (len(self.spatial_scale_range) != 2 or not np.isfinite(self.spatial_scale_range).all()
@@ -123,9 +129,13 @@ class FrameEventKubric(Dataset):
         transform = self._sample_transform(height, width)
         resize_h, resize_w, y0, x0, flip_h, flip_v = transform
         possible_starts = num_intervals - self.clip_length + 1
-        stride = self.frame_interval if self.anchor_aligned else 1
-        candidates_starts = np.arange(0, possible_starts, stride)
         rng = np.random if self.training else np.random.default_rng(self.seed + index)
+        frame_interval = self.frame_interval
+        if self.training and self.frame_interval_weights:
+            weights = np.asarray(list(self.frame_interval_weights.values()), dtype=np.float64)
+            frame_interval = int(rng.choice(list(self.frame_interval_weights), p=weights / weights.sum()))
+        stride = frame_interval if self.anchor_aligned else 1
+        candidates_starts = np.arange(0, possible_starts, stride)
         # A null eval_start samples reproducible windows throughout the sequence.
         starts = rng.permutation(candidates_starts) if self.training or self.eval_start is None else [self.eval_start]
         modes = ([self.warmup_steps, 0] if self.warmup_steps and self.warmup_fallback
@@ -169,22 +179,36 @@ class FrameEventKubric(Dataset):
         if len(selected) < self.num_points:
             selected = np.concatenate((selected, rng.choice(candidates, self.num_points - len(selected), replace=True)))
             rng.shuffle(selected)
+        decoded = {}
+
+        def read_rgb(frame):
+            if frame not in decoded:
+                with Image.open(sequence / "raw" / f"rgba_blur_{frame:05d}.png") as image:
+                    decoded[frame] = np.asarray(image.convert("RGB"))
+            return decoded[frame]
+
+        degradation = None
+        if self.rgb_degradation:
+            from dataset.frame_event_real import sample_photometric_augmentation
+
+            arrivals = interval_indices % frame_interval == 0
+            degradation = RGBDegradation(self.rgb_degradation, arrivals, sample_photometric_augmentation(), rng)
         frames = []
         event_maps = []
         new_frame = []
         previous_rgb_index = None
-        for interval, annotation_index in zip(interval_indices, annotation_indices):
+        for step, (interval, annotation_index) in enumerate(zip(interval_indices, annotation_indices)):
             # A new RGB observation arrives every frame_interval event steps.
-            rgb_index = 1 + (int(interval) // self.frame_interval) * self.frame_interval
+            rgb_index = 1 + (int(interval) // frame_interval) * frame_interval
             if rgb_index != previous_rgb_index:
-                rgb_path = sequence / "raw" / f"rgba_blur_{rgb_index:05d}.png"
-                with Image.open(rgb_path) as image:
-                    rgb = np.asarray(image.convert("RGB"))
+                rgb = read_rgb(rgb_index)
+                if degradation is not None:
+                    rgb = degradation(rgb, step, lambda offset: read_rgb(max(1, rgb_index - offset)))
                 previous_rgb_index = rgb_index
             frames.append(rgb)
             event_path = event_dir / f"{int(annotation_index):03d}.h5"
             event_maps.append(self._read_event(event_path))
-            new_frame.append(interval % self.frame_interval == 0)
+            new_frame.append(interval % frame_interval == 0)
 
         video = np.stack(frames)
         events = np.stack(event_maps).astype(np.float32, copy=False)
@@ -204,7 +228,6 @@ class FrameEventKubric(Dataset):
         if self.feature_distill:
             current_frames = []
             for annotation_index in annotation_indices[prefix:]:
-                with Image.open(sequence / "raw" / f"rgba_blur_{annotation_index:05d}.png") as image:
-                    current_frames.append(np.asarray(image.convert("RGB")))
+                current_frames.append(read_rgb(int(annotation_index)))
             sample["teacher_video"] = self._transform_maps(np.stack(current_frames), transform)
         return sample

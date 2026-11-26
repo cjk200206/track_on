@@ -11,6 +11,16 @@ def memory_parameter(name):
 def build_ft_optimizer(model, args):
     parameters = [(name, parameter) for name, parameter in model.named_parameters()
                   if parameter.requires_grad]
+    if getattr(args, "freeze_rgb_tracker", False):
+        groups = []
+        prefix = "backbone.event_fusion.encoder.fnet."
+        for pretrained, lr in ((True, getattr(args, "event_encoder_lr", args.lr)),
+                               (False, getattr(args, "new_frontend_lr", args.lr))):
+            selected = [parameter for name, parameter in parameters if name.startswith(prefix) == pretrained]
+            if selected:
+                groups.append({"params": selected, "lr": float(lr),
+                               "name": "event_encoder" if pretrained else "new_frontend"})
+        return torch.optim.AdamW(groups, weight_decay=args.wd)
     memory_lr = float(getattr(args, "memory_lr", args.lr))
     new_frontend_lr = getattr(args, "new_frontend_lr", None)
     if new_frontend_lr is not None:
@@ -36,6 +46,8 @@ def build_ft_optimizer(model, args):
 
 class MemoryTrainingSchedule:
     def __init__(self, model, args):
+        self.model = model
+        self.freeze_rgb_tracker = getattr(args, "freeze_rgb_tracker", False)
         self.steps = int(getattr(args, "adaptation_steps", 0))
         self.length = int(getattr(args, "adaptation_T", args.T))
         self.full_length = args.T
@@ -50,6 +62,9 @@ class MemoryTrainingSchedule:
         return "adaptation" if updates < self.steps else "joint"
 
     def apply(self, updates):
+        if self.freeze_rgb_tracker:
+            self.model.train(self.model.training)
+            return self.full_length
         adapting = self.phase(updates) == "adaptation"
         for parameter, trainable in self.parameters:
             parameter.requires_grad_(trainable and not adapting)

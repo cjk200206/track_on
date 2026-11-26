@@ -336,3 +336,33 @@ ffmpeg -i old.mp4 -an -c:v libx264 -pix_fmt yuv420p -movflags +faststart old_h26
 
 If the client still cannot play H.264, use the VP8 WebM option or inspect the
 PNG preview.
+
+### FSPU stage 0
+
+`config/train_frame_event_fspu_stage0_frozen.yaml` trains the independent
+`fspu` frontend with a frozen official RGB tracker and a shared, frozen RGB
+teacher. Only the ETAP trunk and new frontend train; RGB BatchNorm and the
+backend stay in evaluation mode while gradients still pass through the backend.
+The default cumulative backward flow resamples the last updated anchor; it does
+not maintain a separate appearance-residual memory. `fspu_warp_mode: recursive`
+provides the sampling ablation. Evaluation encodes RGB arrivals and events
+one image at a time to match streaming kernel rounding; training stays batched.
+The FSPU configuration starts its 3% linear warmup at 1% of the target LR so
+zero-head updates remain representable in FP16. Stage 1 self-distillation is not
+implemented.
+
+Run training manually (single RTX 3090, effective batch 16):
+
+```bash
+python main_frame_event_ft.py --config config/train_frame_event_fspu_stage0_frozen.yaml --gpus 0 --grad-accum-steps 16
+```
+
+For four GPUs, use `--gpus 0 1 2 3` with the configured accumulation of 4.
+In `config/test_tapformer_real_frame_event_fspu.yaml`, replace `RUN` with the
+training run. Evaluate with the existing entry and `--rgb-keep-every 1`, `2`,
+`4`, or `8`. It retains Exp 1's inference memory of 72, `recent_rgb` policy
+(24 recent + 48 RGB slots), local support radius 8, and AMP:
+
+```bash
+python -m evaluation.test_tapformer_real --config config/test_tapformer_real_frame_event_fspu.yaml --rgb-keep-every 1
+```

@@ -57,6 +57,14 @@ class ETAPFeatureEncoder(nn.Module):
     def _make_layer(in_planes, planes, stride):
         return nn.Sequential(ResidualBlock(in_planes, planes, stride), ResidualBlock(planes, planes))
 
+    def forward_multiscale(self, events):
+        """Expose pretrained stride-4/8/16 features without changing the old head."""
+        x = self.relu1(self.norm1(self.conv1(events)))
+        x = self.layer1(x)
+        e4 = self.layer2(x)
+        e8 = self.layer3(e4)
+        return e4, e8, self.layer4(e8)
+
     def forward(self, events):
         height, width = events.shape[-2:]
         x = self.relu1(self.norm1(self.conv1(events)))

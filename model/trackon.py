@@ -98,9 +98,26 @@ class Track_On2(nn.Module):
                                   if rgb_size else None)
         distill = getattr(args, "feature_distill", {})
         self.distill_proj = (nn.ModuleList(nn.Conv2d(self.D, self.D, 1) for _ in range(4))
-                             if distill.get("enabled", False) else None)
+                             if distill.get("enabled", False) and distill.get("use_proj", True) else None)
         self.distill_weights = tuple(distill.get("scale_weights", (0.4, 0.3, 0.2, 0.1)))
         self.distill_chunk_size = int(distill.get("chunk_size", 8))
+
+        self.freeze_rgb_tracker = getattr(args, "freeze_rgb_tracker", False)
+        if self.freeze_rgb_tracker:
+            for name, parameter in self.named_parameters():
+                if not name.startswith("backbone.event_fusion."):
+                    parameter.requires_grad_(False)
+            self.train()
+
+    def train(self, mode=True):
+        if getattr(self, "freeze_rgb_tracker", False):
+            super().train(False)
+            self.training = mode
+            self.backbone.event_fusion.train(mode)
+            # Backbone checkpoint paths remain active without enabling RGB BN.
+            self.backbone.training = mode
+            return self
+        return super().train(mode)
 
     @property
     def rgb_memory_size(self):
@@ -451,6 +468,10 @@ class Track_On2(nn.Module):
             out["distill_loss"] = dense_feature_loss(
                 self.distill_proj, spatial_features, teacher_features, self.distill_weights,
                 self.distill_chunk_size, self.backbone.with_cp)
+        fusion = getattr(self.backbone, "event_fusion", None)
+        if getattr(fusion, "flow_tv_loss", None) is not None:
+            out["flow_tv_loss"] = fusion.flow_tv_loss
+            fusion.flow_tv_loss = None
         if _state is not None:
             _state.update(query_init=query_init, memories=memories, rgb_memories=rgb_memories)
 

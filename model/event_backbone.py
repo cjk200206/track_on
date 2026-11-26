@@ -4,6 +4,7 @@ import torch
 
 from model.backbone import Backbone
 from model.event_encoder import build_event_encoder
+from model.event_fspu import FSPUEventFusion, FSPUState
 from model.event_fusion import EventFeatureFusion
 from model.event_faod import FAODEventFusion, FAODState
 from model.event_faod_stride4 import FAODStride4EventFusion
@@ -12,7 +13,7 @@ from model.event_motion import MotionEventFusion, MotionState
 from model.event_recurrent import RecurrentEventFusion, RecurrentState
 
 
-FUSION_TYPES = {"simple", "motion_pool", "motion_state", "recurrent", "recurrent_warp", "faod", "faod_stride4", "faod_preserve"}
+FUSION_TYPES = {"simple", "motion_pool", "motion_state", "recurrent", "recurrent_warp", "faod", "faod_stride4", "faod_preserve", "fspu"}
 
 
 def build_backbone(args):
@@ -38,7 +39,7 @@ class EventBackbone(Backbone):
         if fusion_type not in FUSION_TYPES:
             raise ValueError(f"Unknown event_fusion_type: {fusion_type}")
         super().__init__(args)
-        encoder = build_event_encoder(
+        encoder = None if fusion_type == "fspu" else build_event_encoder(
             event_channels, self.D,
             name=getattr(args, "event_encoder", "simple"),
             pretrained_path=getattr(args, "event_pretrained_path", None),
@@ -46,7 +47,14 @@ class EventBackbone(Backbone):
         )
         self.stateful_frontend = fusion_type != "simple"
         self.recurrent_frontend = fusion_type in {"recurrent", "recurrent_warp"}
-        if fusion_type == "faod":
+        if fusion_type == "fspu":
+            self.event_fusion = FSPUEventFusion(
+                event_channels, self.D, pretrained_path=getattr(args, "event_pretrained_path", None),
+                motion_dim=getattr(args, "fspu_motion_dim", 64),
+                warp_mode=getattr(args, "fspu_warp_mode", "cumulative"),
+                gate_bias=getattr(args, "obs_gate_init_bias", 3.5), with_cp=self.with_cp,
+                flow_tv=getattr(args, "lambda_flow_tv", 0.01) > 0)
+        elif fusion_type == "faod":
             self.event_fusion = FAODEventFusion(event_channels, self.D, encoder=encoder)
         elif fusion_type == "faod_preserve":
             self.event_fusion = FAODPreserveEventFusion(
@@ -72,6 +80,8 @@ class EventBackbone(Backbone):
             self.event_fusion = EventFeatureFusion(event_channels, self.D, encoder=encoder)
 
     def create_state(self):
+        if isinstance(self.event_fusion, FSPUEventFusion):
+            return FSPUState()
         if isinstance(self.event_fusion, FAODEventFusion):
             return FAODState()
         if self.recurrent_frontend:
@@ -111,7 +121,12 @@ class EventBackbone(Backbone):
         anchors = state.anchor
         if indices.numel():
             images = video.reshape(batch * time, 3, height, width)[indices]
-            anchors = self._encode_rgb(images)
+            if isinstance(self.event_fusion, FSPUEventFusion) and not self.training:
+                # Match streaming RGB batch size; adapter kernels otherwise round differently.
+                encoded_rgb = [self._encode_rgb(image[None]) for image in images]
+                anchors = tuple(torch.cat(scale, dim=0) for scale in zip(*encoded_rgb))
+            else:
+                anchors = self._encode_rgb(images)
         fresh = tuple(
             feat.new_zeros(batch * time, *feat.shape[1:]).index_copy(0, indices, feat)
             if indices.numel() else feat.new_zeros(batch * time, *feat.shape[1:])
@@ -120,12 +135,16 @@ class EventBackbone(Backbone):
         fresh = tuple(feat.reshape(batch, time, *feat.shape[1:]) for feat in fresh)
         encoded = self.event_fusion.encode_events(events.reshape(batch * time, *events.shape[2:]))
         encoded = tuple(feat.reshape(batch, time, *feat.shape[1:]) for feat in encoded)
+        if isinstance(self.event_fusion, FSPUEventFusion):
+            self.event_fusion.flow_tv_loss = None
         steps = []
         for t in range(time):
             steps.append(self.event_fusion.step(
                 tuple(feat[:, t] for feat in fresh), tuple(feat[:, t] for feat in encoded), flags[:, t], state,
             ))
 
+        if isinstance(self.event_fusion, FSPUEventFusion) and self.event_fusion.flow_tv_loss is not None:
+            self.event_fusion.flow_tv_loss = self.event_fusion.flow_tv_loss / time
         features = tuple(
             torch.stack([step[scale] for step in steps], dim=1).flatten(0, 1)
             for scale in range(4)

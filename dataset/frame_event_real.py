@@ -17,11 +17,7 @@ from dataset.real_world_dataset import (
     _apply_grayscale_blend, _apply_gaussian_noise, _apply_gaussian_blur,
     _apply_motion_blur, _apply_jpeg_compress,
 )
-
-
-_SRGB_VALUES = np.arange(256, dtype=np.float32) / 255.0
-_SRGB_TO_LINEAR = np.where(_SRGB_VALUES <= 0.04045, _SRGB_VALUES / 12.92,
-                           ((_SRGB_VALUES + 0.055) / 1.055) ** 2.4)
+from dataset.rgb_degradation import RGBDegradation, _SRGB_TO_LINEAR
 
 
 def read_temporal_blur(path, rgb, frames, size):
@@ -286,6 +282,7 @@ class FrameEventReal(Dataset):
         self.event_stride = event_stride
         self.photometric_augmentation = training and getattr(args, "photometric_augmentation", True)
         self.feature_distill = training and getattr(args, "feature_distill", {}).get("enabled", False)
+        self.rgb_degradation = getattr(args, "rgb_degradation", {}) if training else {}
         self.temporal_blur = (getattr(args, "temporal_blur", {})
                               if self.photometric_augmentation and args.dataset == "erf" else {})
         if self.temporal_blur:
@@ -337,10 +334,27 @@ class FrameEventReal(Dataset):
         video = np.empty((length, 3, height, width), dtype=np.float32)
         events = np.empty((length, 10, height, width), dtype=np.float32)
         events[0] = 0  # Discard events before this clip's RGB/query initialization.
-        new_rgb = np.arange(length) % (args.rgb_native_interval // stride) == 0
+        drop_weights = getattr(args, "rgb_drop_stride_weights", None) if self.training else None
+        drop = 1
+        if args.dataset == "dsec" and drop_weights:
+            weights = np.asarray(list(drop_weights.values()), dtype=np.float64)
+            drop = int(rng.choice(list(drop_weights), p=weights / weights.sum()))
+        new_rgb = np.arange(length) % (args.rgb_native_interval // stride * drop) == 0
         sequence = Path(args.root) / record["sequence"] / args.rgb_directory
         event_path = Path(args.event_roots[stride]) / f"{record['sequence']}.h5"
         transforms = sample_photometric_augmentation() if self.photometric_augmentation else ()
+        degradation = (RGBDegradation(self.rgb_degradation, new_rgb, transforms, rng)
+                       if self.rgb_degradation else None)
+        decoded = {}
+
+        def read_rgb(path):
+            if path not in decoded:
+                image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+                if image is None or image.shape[:2] != tuple(record["image_size"]):
+                    raise ValueError(f"Unreadable RGB or changed image size: {path}")
+                decoded[path] = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+            return decoded[path]
+
         teacher_frames = []
         blur_frames = 1
         probability = self.temporal_blur.get("probability", 0.0)
@@ -354,10 +368,7 @@ class FrameEventReal(Dataset):
                 raw_rgb = None
                 if need_teacher or new_rgb[step]:
                     path = sequence / timing["rgb_files"][step]
-                    raw_rgb = cv2.imread(str(path), cv2.IMREAD_COLOR)
-                    if raw_rgb is None or raw_rgb.shape[:2] != tuple(record["image_size"]):
-                        raise ValueError(f"Unreadable RGB or changed image size: {path}")
-                    raw_rgb = cv2.cvtColor(raw_rgb, cv2.COLOR_BGR2RGB)
+                    raw_rgb = read_rgb(path)
                 if need_teacher:
                     teacher_frames.append(cv2.resize(raw_rgb, (width, height)).transpose(2, 0, 1))
                 if new_rgb[step]:
@@ -365,7 +376,13 @@ class FrameEventReal(Dataset):
                     rgb = (read_temporal_blur(path, raw_rgb, blur_frames, (width, height))
                            if blur_frames > 1 and step else cv2.resize(raw_rgb, (width, height)))
                     # Augment each arrival once; held RGB includes the same noise realization.
-                    if self.photometric_augmentation:
+                    if degradation is not None:
+                        def previous(offset):
+                            frame = max(0, int(path.stem) - offset)
+                            past = path.with_name(f"{frame:0{len(path.stem)}d}{path.suffix}")
+                            return cv2.resize(read_rgb(past), (width, height))
+                        rgb = degradation(rgb, step, previous if args.dataset == "erf" else None)
+                    elif self.photometric_augmentation:
                         rgb = apply_photometric_augmentation(rgb, transforms)
                 video[step] = rgb.transpose(2, 0, 1)
                 if step:
