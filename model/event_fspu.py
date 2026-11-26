@@ -52,10 +52,11 @@ class MultiScaleETAPEncoder(nn.Module):
         self.with_cp = with_cp
 
     def _encode(self, events):
-        raw = self.fnet.forward_multiscale(events)
-        e4, e8, e16 = (layer(value) for layer, value in zip(self.lateral, raw))
-        e8 = self.merge8(e8 + F.interpolate(e16, size=e8.shape[-2:], mode="bilinear", align_corners=False))
-        return self.merge4(e4 + F.interpolate(e8, size=e4.shape[-2:], mode="bilinear", align_corners=False))
+        with torch.autocast(device_type=events.device.type, enabled=False):
+            raw = self.fnet.forward_multiscale(events.float())
+            e4, e8, e16 = (layer(value) for layer, value in zip(self.lateral, raw))
+            e8 = self.merge8(e8 + F.interpolate(e16, size=e8.shape[-2:], mode="bilinear", align_corners=False))
+            return self.merge4(e4 + F.interpolate(e8, size=e4.shape[-2:], mode="bilinear", align_corners=False))
 
     def forward(self, events):
         if self.with_cp and self.training and torch.is_grad_enabled():
@@ -118,16 +119,15 @@ class FSPUEventFusion(nn.Module):
     def _predict(self, event, active, state4, motion, flow4, *source):
         mask = active[:, None, None, None]
         context = self.state_proj(state4)
-        velocity = self.flow_head(self.flow_net(torch.cat((event, motion, context), dim=1))).float()
+        velocity = self.flow_head(self.flow_net(torch.cat((event, motion, context), dim=1)))
         velocity = velocity * mask
-        with torch.autocast(device_type=event.device.type, enabled=False):
-            hidden = warp_features(motion, velocity)
-            flow = velocity + warp_features(flow4, velocity)
-            displacement = flow if self.warp_mode == "cumulative" else velocity
-            warped = tuple(warp_features(value, resize_warp(displacement, value.shape[-2:])) for value in source)
-        hidden = self.motion_gru(hidden, torch.cat((event, velocity.to(event.dtype)), dim=1))
+        hidden = warp_features(motion, velocity)
+        flow = velocity + warp_features(flow4, velocity)
+        displacement = flow if self.warp_mode == "cumulative" else velocity
+        warped = tuple(warp_features(value, resize_warp(displacement, value.shape[-2:])) for value in source)
+        hidden = self.motion_gru(hidden, torch.cat((event, velocity), dim=1))
         hidden = torch.where(mask, hidden, motion)
-        refine_in = torch.cat((warped[0], hidden, event, flow.to(event.dtype)), dim=1)
+        refine_in = torch.cat((warped[0], hidden, event, flow), dim=1)
         delta = self.refine(refine_in) * mask
         return (warped[0] + delta, *warped[1:]), hidden, flow, velocity
 
@@ -137,26 +137,32 @@ class FSPUEventFusion(nn.Module):
         gate = event.new_zeros(event.shape[0], 1, *event.shape[-2:])
         if indices.numel():
             inputs = torch.cat((rgb[0][indices], predicted[0][indices], event[indices]), dim=1)
-            values = self.obs_gate(inputs).float().sigmoid().to(gate.dtype)
+            values = self.obs_gate(inputs).sigmoid()
             gate = gate.index_copy(0, indices, values)
         outputs = []
         for prior, observation in zip(predicted, rgb):
-            weight = F.adaptive_avg_pool2d(gate, prior.shape[-2:]).to(prior.dtype)
+            weight = F.adaptive_avg_pool2d(gate, prior.shape[-2:])
             outputs.append((1 - weight) * prior + weight * observation)
         return tuple(outputs)
 
     def _advance(self, event, active, arrival, state4, motion, flow4, *features):
-        source, rgb = features[:4], features[4:]
-        predicted, hidden, flow, velocity = self._predict(event, active, state4, motion, flow4, *source)
-        return self._update(predicted, rgb, event, arrival), hidden, flow, velocity
+        # Keep the recurrent FSPU frontend in FP32 to avoid FP16 backward overflow.
+        with torch.autocast(device_type=event.device.type, enabled=False):
+            event, state4 = event.float(), state4.float()
+            motion, flow4 = motion.float(), flow4.float()
+            source = tuple(value.float() for value in features[:4])
+            rgb = tuple(value.float() for value in features[4:])
+            predicted, hidden, flow, velocity = self._predict(event, active, state4, motion, flow4, *source)
+            return self._update(predicted, rgb, event, arrival), hidden, flow, velocity
 
     def step(self, rgb_features, event_features, img_ifnew, state):
         event, step_has_event = event_features
         if state.anchor is None:
+            rgb_features = tuple(value.float() for value in rgb_features)
             state.anchor = rgb_features
             state.state4 = rgb_features[0]
             state.flow4 = event.new_zeros(event.shape[0], 2, *event.shape[-2:], dtype=torch.float32)
-            state.motion = torch.zeros_like(event)
+            state.motion = event.new_zeros(event.shape, dtype=torch.float32)
             state.has_event = torch.zeros_like(step_has_event)
             if self.warp_mode == "recursive":
                 state.prev_scales = rgb_features
