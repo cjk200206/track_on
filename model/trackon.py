@@ -16,6 +16,7 @@ from model.trajectory_history import TrajectoryHistoryScorer, trajectory_entry
 from model.candidate_history import CandidateHistoryScorer
 from model.point_memory import PointMemory, RGBMemoryReader, read_memory, resize_time_embedding
 from model.feature_distillation import dense_feature_loss
+from model.event_fspu_v2 import FSPUV2EventFusion
 
 from utils.coord_utils import indices_to_coords
 
@@ -100,6 +101,7 @@ class Track_On2(nn.Module):
         self.distill_proj = (nn.ModuleList(nn.Conv2d(self.D, self.D, 1) for _ in range(4))
                              if distill.get("enabled", False) and distill.get("use_proj", True) else None)
         self.distill_weights = tuple(distill.get("scale_weights", (0.4, 0.3, 0.2, 0.1)))
+        self.pred_distill_weight = float(distill.get("pred_distill_weight", 0.5))
         self.distill_chunk_size = int(distill.get("chunk_size", 8))
 
         self.freeze_rgb_tracker = getattr(args, "freeze_rgb_tracker", False)
@@ -194,11 +196,11 @@ class Track_On2(nn.Module):
                       "P_candidates": positions}
         return patch, selected_offsets, visibility, uncertainty, None, candidates
 
-    def _backbone_features(self, video, events=None, img_ifnew=None, frontend_state=None, return_spatial=False):
+    def _backbone_features(self, video, events=None, img_ifnew=None, frontend_state=None, return_spatial=False, return_aux=False):
         """Keep event arguments out of the RGB backbone's interface."""
         if isinstance(self.backbone, EventBackbone):
             return self.backbone(video, events=events, img_ifnew=img_ifnew,
-                                 frontend_state=frontend_state, return_spatial=return_spatial)
+                                 frontend_state=frontend_state, return_spatial=return_spatial, return_aux=return_aux)
         if events is not None:
             raise ValueError("events were provided, but event_channels is not configured")
         return self.backbone(video)
@@ -321,10 +323,14 @@ class Track_On2(nn.Module):
             if "frontend" not in _state:
                 _state["frontend"] = self.backbone.create_state()
             frontend_state = _state["frontend"]
+        fusion = getattr(self.backbone, "event_fusion", None)
+        return_aux = isinstance(fusion, FSPUV2EventFusion) and self.training and torch.is_grad_enabled()
         backbone_output = self._backbone_features(
             video, events=events, img_ifnew=img_ifnew, frontend_state=frontend_state,
-            return_spatial=teacher_features is not None)
-        if teacher_features is not None:
+            return_spatial=teacher_features is not None, return_aux=return_aux)
+        if return_aux:
+            backbone_output, spatial_features, predicted, flows = backbone_output
+        elif teacher_features is not None:
             backbone_output, spatial_features = backbone_output
         f4, f8, f16, f32 = backbone_output
         if teacher_features is not None and self.backbone.with_cp and self.training and torch.is_grad_enabled():
@@ -465,10 +471,21 @@ class Track_On2(nn.Module):
             out["C2"] = C2
         out.update(candidate_outputs)
         if teacher_features is not None:
-            out["distill_loss"] = dense_feature_loss(
-                self.distill_proj, spatial_features, teacher_features, self.distill_weights,
-                self.distill_chunk_size, self.backbone.with_cp)
-        fusion = getattr(self.backbone, "event_fusion", None)
+            args = (teacher_features, self.distill_weights, self.distill_chunk_size, self.backbone.with_cp)
+            distill = dense_feature_loss(self.distill_proj, spatial_features, *args)
+            if return_aux:
+                pred_distill = dense_feature_loss(self.distill_proj, predicted, *args)
+                weight = self.pred_distill_weight
+                out["pred_distill_loss"] = pred_distill.detach()
+                out["post_distill_loss"] = distill.detach()
+                distill = (1 - weight) * distill + weight * pred_distill
+            out["distill_loss"] = distill
+        if return_aux:
+            out["flow_predictions"] = flows
+            if fusion.collect_flow_tv:
+                vel = flows[2]
+                diff = (vel[..., 1:] - vel[..., :-1], vel[..., 1:, :] - vel[..., :-1, :])
+                out["flow_tv_loss"] = sum((d.square() + 1e-6).sqrt().mean() for d in diff)
         if getattr(fusion, "flow_tv_loss", None) is not None:
             out["flow_tv_loss"] = fusion.flow_tv_loss
             fusion.flow_tv_loss = None

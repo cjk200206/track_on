@@ -37,6 +37,7 @@ from dataset.frame_event_real import FrameEventReal, real_source_args
 from dataset.frame_event_index import load_real_index, load_synthetic_index
 from dataset.frame_event_kubric import FrameEventKubric
 from dataset.frame_event_mixed import MixedFrameEventDataset, MixedFrameEventSampler, WeightedSourceSampler
+from model.event_fspu_v2 import track_flow_loss
 from model.loss import Loss_Function
 from utils.tensorboard_utils import FrameEventTensorBoard
 from utils.train_utils import get_scheduler, load_args_from_yaml, load_pretrained_weights
@@ -387,6 +388,10 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
     start_epoch, start_batch, steps, best_error = 0, 0, 0, float("inf")
     successful_updates = 0
     distill_config = getattr(args, "feature_distill", {})
+    flow_metrics = {"fspu": ("flow_tv_loss",),
+                    "fspu_v2": ("flow_tv_loss", "flow_sup_loss")}.get(args.event_fusion_type, ())
+    if args.event_fusion_type == "fspu_v2" and distill_config.get("enabled", False):
+        flow_metrics += ("pred_distill_loss", "post_distill_loss")
     teacher = None
     distill_weight = float(distill_config.get("lambda_distill", 2.0))
     if distill_config.get("enabled", False):
@@ -474,6 +479,11 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
                     out = model(batch["video"], batch["queries"].clone(), events=batch["events"],
                                 img_ifnew=batch["img_ifnew"], p_mask=args.memory_mask_probability,
                                 warmup_steps=prefix, teacher_features=teacher_features)
+                    if "flow_predictions" in out:
+                        out["flow_sup_loss"] = track_flow_loss(
+                            out.pop("flow_predictions"), batch["tracks"], batch["visibility"],
+                            batch.get("label_valid"), batch["img_ifnew"], prefix, batch["video"].shape[-2:],
+                            beta=getattr(args, "flow_sup_beta", 1.0))
                     batch = supervised_clip(batch)
                     if synthetic:
                         parts = dict(zip(synthetic_names, synthetic_loss_fn(
@@ -488,6 +498,8 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
                         distill_loss = out["distill_loss"]
                         weighted_distill = distill_weight * distill_loss
                         loss = tracking_loss + weighted_distill
+                    if "flow_sup_loss" in out:
+                        loss = loss + float(getattr(args, "lambda_flow_sup", 1.0)) * out["flow_sup_loss"]
                     if "flow_tv_loss" in out:
                         loss = loss + float(getattr(args, "lambda_flow_tv", 0.01)) * out["flow_tv_loss"]
                 if not torch.isfinite(loss):
@@ -522,8 +534,7 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
                             frequency_values[index] = raw_loss.detach().float()
                             frequency_values[count + index] = 1
                 values.extend(frequency_values.unbind())
-            if args.event_fusion_type == "fspu":
-                values.append(out.get("flow_tv_loss", loss.new_zeros(())).detach().float())
+            values.extend(out.get(name, loss.new_zeros(())).detach().float() for name in flow_metrics)
             if teacher is not None:
                 values.extend((distill_loss.detach().float(), weighted_distill.detach().float(),
                                tracking_loss.detach().float(), loss.new_tensor(distill_weight)))
@@ -539,17 +550,27 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
                 continue
             scaler.unscale_(optimizer)
             norm = torch.nn.utils.clip_grad_norm_((p for p in model.parameters() if p.requires_grad), 1.0)
-            if not args.amp and not torch.isfinite(norm):
+            finite_norm = torch.isfinite(norm).to(device=device, dtype=torch.int32)
+            if dist.is_initialized():
+                dist.all_reduce(finite_norm, op=dist.ReduceOp.MIN)
+            norm_is_finite = bool(finite_norm.item())
+            if not args.amp and not norm_is_finite:
                 raise RuntimeError("Non-finite FT gradients")
             previous_scale = scaler.get_scale()
-            scaler.step(optimizer)
-            scaler.update()
-            updated = scaler.get_scale() >= previous_scale
+            if norm_is_finite:
+                scaler.step(optimizer)
+                scaler.update()
+                updated = scaler.get_scale() >= previous_scale
+            else:
+                # Reset GradScaler state without stepping zeroed/non-finite gradients.
+                scaler.update()
+                updated = False
             if updated:
                 scheduler.step()
                 successful_updates += 1
             elif rank == 0:
-                print(f"AMP skipped update at epoch={epoch + 1}, batch={next_batch}", flush=True)
+                reason = "" if norm_is_finite else f" (non-finite grad norm={float(norm)})"
+                print(f"AMP skipped update at epoch={epoch + 1}, batch={next_batch}{reason}", flush=True)
             optimizer.zero_grad(set_to_none=True)
             steps += 1
             if dist.is_initialized():
@@ -592,8 +613,8 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
             training_metrics = {**mixture, "successful_updates": successful_updates,
                                 "adaptation": int(phase == "adaptation"), "clip_length": clip_length}
             training_metrics.update(distill_metrics)
-            if args.event_fusion_type == "fspu":
-                training_metrics["flow_tv_loss"] = means[metric_offset + 4 * len(frequency_keys)]
+            flow_offset = metric_offset + 4 * len(frequency_keys)
+            training_metrics.update(zip(flow_metrics, means[flow_offset:flow_offset + len(flow_metrics)]))
             lr_name = "new_frontend_lr" if getattr(args, "new_frontend_lr", None) is not None else "memory_lr"
             training_metrics[lr_name] = optimizer.param_groups[-1]["lr"]
             logger.training(steps, loss=means[0], components=components,
@@ -607,8 +628,7 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
                           "amp_scale": scaler.get_scale(), "phase": phase,
                           "successful_updates": successful_updates, "clip_length": clip_length}
                 record.update(distill_metrics)
-                if args.event_fusion_type == "fspu":
-                    record["flow_tv_loss"] = training_metrics["flow_tv_loss"]
+                record.update((name, training_metrics[name]) for name in flow_metrics)
                 if getattr(args, "new_frontend_lr", None) is not None:
                     record["new_frontend_lr"] = optimizer.param_groups[-1]["lr"]
                 if mixture:
@@ -722,7 +742,7 @@ def main():
             raise ValueError("updates_per_epoch must be a positive integer")
         for source in args.real_sources:
             real_source_args(args, source)
-    if args.event_fusion_type not in {"recurrent", "faod", "faod_stride4", "faod_preserve", "fspu"} or args.event_channels != 10:
+    if args.event_fusion_type not in {"recurrent", "faod", "faod_stride4", "faod_preserve", "fspu", "fspu_v2"} or args.event_channels != 10:
         raise ValueError("This entry expects a recurrent, FAOD or FSPU 10-channel FE model")
     if (int(getattr(args, "adaptation_steps", 0)) < 0
             or not 2 <= int(getattr(args, "adaptation_T", args.T)) <= args.T

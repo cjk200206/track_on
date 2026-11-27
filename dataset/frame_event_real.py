@@ -370,7 +370,10 @@ class FrameEventReal(Dataset):
                     path = sequence / timing["rgb_files"][step]
                     raw_rgb = read_rgb(path)
                 if need_teacher:
-                    teacher_frames.append(cv2.resize(raw_rgb, (width, height)).transpose(2, 0, 1))
+                    clean = cv2.resize(raw_rgb, (width, height))
+                    if degradation is not None and degradation.align_teacher_color:
+                        clean = degradation.apply_color(clean)
+                    teacher_frames.append(clean.transpose(2, 0, 1))
                 if new_rgb[step]:
                     # Skip temporal blur at query initialization; held RGB is reused on event steps.
                     rgb = (read_temporal_blur(path, raw_rgb, blur_frames, (width, height))

@@ -228,6 +228,9 @@ class FrameEventKubric(Dataset):
         if self.feature_distill:
             current_frames = []
             for annotation_index in annotation_indices[prefix:]:
-                current_frames.append(read_rgb(int(annotation_index)))
+                clean = read_rgb(int(annotation_index))
+                if degradation is not None and degradation.align_teacher_color:
+                    clean = degradation.apply_color(clean)
+                current_frames.append(clean)
             sample["teacher_video"] = self._transform_maps(np.stack(current_frames), transform)
         return sample

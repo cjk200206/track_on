@@ -5,6 +5,7 @@ import torch
 from model.backbone import Backbone
 from model.event_encoder import build_event_encoder
 from model.event_fspu import FSPUEventFusion, FSPUState
+from model.event_fspu_v2 import FSPUV2EventFusion, FSPUV2State
 from model.event_fusion import EventFeatureFusion
 from model.event_faod import FAODEventFusion, FAODState
 from model.event_faod_stride4 import FAODStride4EventFusion
@@ -13,7 +14,7 @@ from model.event_motion import MotionEventFusion, MotionState
 from model.event_recurrent import RecurrentEventFusion, RecurrentState
 
 
-FUSION_TYPES = {"simple", "motion_pool", "motion_state", "recurrent", "recurrent_warp", "faod", "faod_stride4", "faod_preserve", "fspu"}
+FUSION_TYPES = {"simple", "motion_pool", "motion_state", "recurrent", "recurrent_warp", "faod", "faod_stride4", "faod_preserve", "fspu", "fspu_v2"}
 
 
 def build_backbone(args):
@@ -39,7 +40,7 @@ class EventBackbone(Backbone):
         if fusion_type not in FUSION_TYPES:
             raise ValueError(f"Unknown event_fusion_type: {fusion_type}")
         super().__init__(args)
-        encoder = None if fusion_type == "fspu" else build_event_encoder(
+        encoder = None if fusion_type in {"fspu", "fspu_v2"} else build_event_encoder(
             event_channels, self.D,
             name=getattr(args, "event_encoder", "simple"),
             pretrained_path=getattr(args, "event_pretrained_path", None),
@@ -47,13 +48,15 @@ class EventBackbone(Backbone):
         )
         self.stateful_frontend = fusion_type != "simple"
         self.recurrent_frontend = fusion_type in {"recurrent", "recurrent_warp"}
-        if fusion_type == "fspu":
-            self.event_fusion = FSPUEventFusion(
+        if fusion_type in {"fspu", "fspu_v2"}:
+            fusion_class = FSPUV2EventFusion if fusion_type == "fspu_v2" else FSPUEventFusion
+            options = {"corr_radius": getattr(args, "fspu_corr_radius", 4)} if fusion_type == "fspu_v2" else {}
+            self.event_fusion = fusion_class(
                 event_channels, self.D, pretrained_path=getattr(args, "event_pretrained_path", None),
                 motion_dim=getattr(args, "fspu_motion_dim", 64),
                 warp_mode=getattr(args, "fspu_warp_mode", "cumulative"),
                 gate_bias=getattr(args, "obs_gate_init_bias", 3.5), with_cp=self.with_cp,
-                flow_tv=getattr(args, "lambda_flow_tv", 0.01) > 0)
+                flow_tv=getattr(args, "lambda_flow_tv", 0.01) > 0, **options)
         elif fusion_type == "faod":
             self.event_fusion = FAODEventFusion(event_channels, self.D, encoder=encoder)
         elif fusion_type == "faod_preserve":
@@ -80,6 +83,8 @@ class EventBackbone(Backbone):
             self.event_fusion = EventFeatureFusion(event_channels, self.D, encoder=encoder)
 
     def create_state(self):
+        if isinstance(self.event_fusion, FSPUV2EventFusion):
+            return FSPUV2State()
         if isinstance(self.event_fusion, FSPUEventFusion):
             return FSPUState()
         if isinstance(self.event_fusion, FAODEventFusion):
@@ -88,17 +93,17 @@ class EventBackbone(Backbone):
             return RecurrentState()
         return MotionState() if self.stateful_frontend else None
 
-    def forward(self, video, events=None, img_ifnew=None, frontend_state=None, return_spatial=False):
+    def forward(self, video, events=None, img_ifnew=None, frontend_state=None, return_spatial=False, return_aux=False):
         batch, time, _, height, width = video.shape
         assert (height, width) == (self.H, self.W), "Input video size must match input_size"
         if self.stateful_frontend:
-            return self._stateful_features(video, events, img_ifnew, frontend_state, return_spatial)
+            return self._stateful_features(video, events, img_ifnew, frontend_state, return_spatial, return_aux)
         features = self._add_position(self._encode_rgb(video.reshape(batch * time, 3, height, width)))
         if events is not None:
             features = self.event_fusion(features, events)
         return self._to_tokens(features, batch, time)
 
-    def _stateful_features(self, video, events, img_ifnew, frontend_state, return_spatial=False):
+    def _stateful_features(self, video, events, img_ifnew, frontend_state, return_spatial=False, return_aux=False):
         """Encode each new RGB once; build current-grid features before adding PE."""
         batch, time, _, height, width = video.shape
         state = frontend_state if frontend_state is not None else self.create_state()
@@ -121,7 +126,7 @@ class EventBackbone(Backbone):
         anchors = state.anchor
         if indices.numel():
             images = video.reshape(batch * time, 3, height, width)[indices]
-            if isinstance(self.event_fusion, FSPUEventFusion) and not self.training:
+            if isinstance(self.event_fusion, (FSPUEventFusion, FSPUV2EventFusion)) and not self.training:
                 # Match streaming RGB batch size; adapter kernels otherwise round differently.
                 encoded_rgb = [self._encode_rgb(image[None]) for image in images]
                 anchors = tuple(torch.cat(scale, dim=0) for scale in zip(*encoded_rgb))
@@ -138,10 +143,17 @@ class EventBackbone(Backbone):
         if isinstance(self.event_fusion, FSPUEventFusion):
             self.event_fusion.flow_tv_loss = None
         steps = []
+        predictions, flows = [], []
         for t in range(time):
-            steps.append(self.event_fusion.step(
-                tuple(feat[:, t] for feat in fresh), tuple(feat[:, t] for feat in encoded), flags[:, t], state,
-            ))
+            inputs = (tuple(feat[:, t] for feat in fresh), tuple(feat[:, t] for feat in encoded), flags[:, t], state)
+            if return_aux:
+                features, predicted, flow = self.event_fusion.step(*inputs, return_aux=True)
+                steps.append(features)
+                if return_spatial:
+                    predictions.append(predicted)
+                flows.append(flow)
+            else:
+                steps.append(self.event_fusion.step(*inputs))
 
         if isinstance(self.event_fusion, FSPUEventFusion) and self.event_fusion.flow_tv_loss is not None:
             self.event_fusion.flow_tv_loss = self.event_fusion.flow_tv_loss / time
@@ -150,4 +162,8 @@ class EventBackbone(Backbone):
             for scale in range(4)
         )
         tokens = self._to_tokens(self._add_position(features), batch, time)
+        if return_aux:
+            predicted = tuple(torch.stack(scale, dim=1).flatten(0, 1) for scale in zip(*predictions))
+            flows = tuple(torch.stack(scale, dim=1) for scale in zip(*flows))
+            return tokens, features, predicted, flows
         return (tokens, features) if return_spatial else tokens

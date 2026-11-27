@@ -118,7 +118,8 @@ class FSPUEventFusion(nn.Module):
 
     def _predict(self, event, active, state4, motion, flow4, *source):
         mask = active[:, None, None, None]
-        context = self.state_proj(state4)
+        # Detach visual context to prevent exponential BPTT blowup across state4 -> flow -> warp -> state4.
+        context = self.state_proj(state4.detach())
         velocity = self.flow_head(self.flow_net(torch.cat((event, motion, context), dim=1)))
         velocity = velocity * mask
         hidden = warp_features(motion, velocity)

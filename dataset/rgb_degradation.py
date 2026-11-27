@@ -27,6 +27,7 @@ class RGBDegradation:
 
     def __init__(self, config, arrivals, transforms, rng):
         self.rng = rng
+        self.align_teacher_color = config.get("align_teacher_color", False)
         self.transforms = [(fn, args) for fn, args in transforms if fn in _COLOR_TRANSFORMS]
         self.hard = {}
         steps = np.flatnonzero(arrivals)[1:]
@@ -39,6 +40,15 @@ class RGBDegradation:
             for index in sorted(selected)[:count]:
                 self.hard[int(steps[index])] = int(rng.choice(3))
 
+    def _color(self, image):
+        image = np.clip(image, 0, 255)
+        for transform, parameters in self.transforms:
+            image = transform(image, *parameters)
+        return image
+
+    def apply_color(self, rgb):
+        return self._color(rgb.astype(np.float32)).clip(0, 255).astype(np.uint8)
+
     def __call__(self, rgb, step, read_previous=None):
         rng = self.rng
         kind = None if step == 0 else self.hard.get(step)
@@ -50,9 +60,7 @@ class RGBDegradation:
                 image = linear_mean(images)
             if read_previous is None or rng.random() < 0.5:
                 image = _apply_motion_blur(image, int(rng.choice((11, 15, 19, 25))), rng.uniform(0, 360))
-        image = np.clip(image, 0, 255)
-        for transform, parameters in self.transforms:
-            image = transform(image, *parameters)
+        image = self._color(image)
         if kind == 1:
             exposed = np.clip(image * rng.uniform(2.5, 5.0) + rng.uniform(30, 80), 0, 255)
             if rng.random() < 0.5:

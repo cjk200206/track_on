@@ -194,6 +194,7 @@ def _extract_state_dict(obj) -> dict:
 def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefixes=()):
     from model.event_faod import FAODEventFusion
     from model.event_fspu import FSPUEventFusion
+    from model.event_fspu_v2 import FSPUV2EventFusion
     from model.event_faod_stride4 import FAODStride4EventFusion
     from model.event_faod_preserve import FAODPreserveEventFusion
 
@@ -208,7 +209,7 @@ def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefix
 
     frontend = getattr(getattr(model, "backbone", None), "event_fusion", None)
     prefix = "backbone.event_fusion."
-    if isinstance(frontend, FSPUEventFusion):
+    if isinstance(frontend, (FSPUEventFusion, FSPUV2EventFusion)):
         extra_allowed_missing_prefixes += (prefix,)
     if isinstance(frontend, FAODPreserveEventFusion):
         extra_allowed_missing_prefixes += tuple(prefix + name for name in (

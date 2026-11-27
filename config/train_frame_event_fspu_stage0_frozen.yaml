@@ -81,7 +81,7 @@ delta_v: 0.8
 memory_mask_probability: 0.1
 epoch_num: 20
 grad_accum_steps: 4
-save_every: 5
+save_every: 15
 log_every: 20
 lr: 0.00003
 event_encoder_lr: 0.0001
