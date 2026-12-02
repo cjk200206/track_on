@@ -1,0 +1,106 @@
+# FSPU-v4 Stage 2 mixed fine-tuning from the completed Kubric Stage 1.
+# Effective batch 16: 4 GPUs x accumulation 4, or 1 GPU x accumulation 16.
+real_sources:
+  - name: erf
+    dataset: erf
+    root: /remote-home/share/cjk/track_on/data/erf_x170/train
+    event_root: /remote-home/share/cjk/track_on/data/erf_x170/erf_time_surfaces/train
+    event_stride_weights: {2: 1, 4: 2, 8: 2}
+    label_root: /remote-home/share/cjk/track_on/data/erf_x170/erf_pseudo_labels/train/stride_2_t96
+    rgb_native_interval: 16
+  - name: dsec
+    dataset: dsec
+    root: /remote-home/share/cjk/datasets/DSEC/train
+    event_root: /remote-home/share/cjk/datasets/DSEC/dsec_time_surfaces/train/stride_1
+    label_root: /remote-home/share/cjk/datasets/DSEC/dsec_pseudo_labels/train/stride_1_t48
+    event_native_stride: 1
+    rgb_native_interval: 2
+    rgb_drop_stride_weights: {1: 2, 2: 4, 4: 3}
+
+checkpoint_path: outputs/frame_event_fspu_v4_stage1/RUN/best.pt
+output_dir: /remote-home/share/cjk/track_on/outputs/frame_event_fspu_v4_stage2_ft
+freeze_rgb_tracker: false
+
+syn_real_training: true
+schedule_syn_weight: false
+sampling_weights: {synthetic: 4, erf: 3, dsec: 3}
+updates_per_epoch: 175
+synthetic_frame_interval: 4
+synthetic_frame_interval_weights: {1: 1, 2: 2, 4: 4, 8: 3}
+event_kubric_root: /remote-home/share/cjk/track_on/data/event_kubric
+event_kubric_sources:
+  - {name: train_batch, weight: 21, val_fraction: 0.1}
+  - {name: train_seq, weight: 21, val_fraction: 0.1}
+  - {name: train_batch_panning, weight: 14, val_fraction: 0.1}
+  - {name: train_seq_panning, weight: 14, val_fraction: 0.1}
+  - {name: fast_batch, weight: 9, val_fraction: 0.1}
+  - {name: fast_seq, weight: 9, val_fraction: 0.1}
+  - {name: fast_batch_panning, weight: 6, val_fraction: 0.1}
+  - {name: fast_seq_panning, weight: 6, val_fraction: 0.1}
+spatial_augmentation: true
+spatial_scale_range: [1.0, 1.2]
+photometric_augmentation: true
+rgb_degradation: {hard_degrade_clip_prob: 0.35, align_teacher_color: false}
+
+input_size: [384, 512]
+T: 24
+warmup_steps: 24
+warmup_fallback: true
+N: 192
+min_query_points: null
+min_visible_fraction: 0.5
+val_fraction: 0.1
+split_seed: 1234
+bs: 1
+num_workers: 8
+val_num_workers: 8
+
+# Exp 1 backend; inference keeps the existing recent_rgb 24+48 policy.
+M: 24
+rgb_memory_size: 0
+D: 256
+K: 16
+decoder_layer_num: 3
+predicton_head_layer_num: 3
+rerank_layer_num: 3
+vit_backbone: dinov3_s_plus
+vit_pretrained_path: /remote-home/share/cjk/track_on/checkpoints/dinov3_hf/vits16plus_lvd1689m
+vit_upsample_factor: 1.143
+grad_checkpoint: true
+event_channels: 10
+event_fusion_type: fspu_v4
+event_encoder: etap
+event_pretrained_path: /remote-home/share/cjk/track_on/checkpoints/ETAP_v1_cvpr25.pth
+fspu_motion_dim: 64
+fspu_hidden_dim: 128
+fspu_corr_radius: 4
+fspu_align_groups: 8
+fspu_align_prev_offsets: 3
+fspu_align_max_offset: 6.0
+fspu_align_center_bias: 3.5
+fspu_static_mix_init_bias: -2.0
+fspu_detach_prev_sample: false
+obs_gate_init_bias: 3.5
+lambda_flow_sup: 2.0
+flow_scale_weights: [0.5, 0.5]
+flow_sup_beta: 1.0
+lambda_clean_gate: 1.0
+
+lambda_patch_cls: 3.0
+delta_v: 0.8
+memory_mask_probability: 0.1
+epoch_num: 30
+grad_accum_steps: 4
+save_every: 5
+log_every: 20
+lr: 0.00003
+event_encoder_lr: 0.00003
+new_frontend_lr: 0.00003
+warmup_ratio: 0.03
+warmup_start_factor: 0.01
+wd: 0.00001
+amp: true
+amp_init_scale: 1024
+seed: 1234
+
+feature_distill: {enabled: false}

@@ -7,15 +7,17 @@ from model.event_encoder import build_event_encoder
 from model.event_fspu import FSPUEventFusion, FSPUState
 from model.event_fspu_v2 import FSPUV2EventFusion, FSPUV2State
 from model.event_fspu_v3 import FSPUV3EventFusion, FSPUV3State
+from model.event_fspu_v4 import FSPUV4EventFusion, FSPUV4State
 from model.event_fusion import EventFeatureFusion
 from model.event_faod import FAODEventFusion, FAODState
 from model.event_faod_stride4 import FAODStride4EventFusion
 from model.event_faod_preserve import FAODPreserveEventFusion
+from model.event_faod_preserve_gate import FAODPreserveGateEventFusion
 from model.event_motion import MotionEventFusion, MotionState
 from model.event_recurrent import RecurrentEventFusion, RecurrentState
 
 
-FUSION_TYPES = {"simple", "motion_pool", "motion_state", "recurrent", "recurrent_warp", "faod", "faod_stride4", "faod_preserve", "fspu", "fspu_v2", "fspu_v3"}
+FUSION_TYPES = {"simple", "motion_pool", "motion_state", "recurrent", "recurrent_warp", "faod", "faod_stride4", "faod_preserve", "faod_preserve_gate", "fspu", "fspu_v2", "fspu_v3", "fspu_v4"}
 
 
 def build_backbone(args):
@@ -41,7 +43,7 @@ class EventBackbone(Backbone):
         if fusion_type not in FUSION_TYPES:
             raise ValueError(f"Unknown event_fusion_type: {fusion_type}")
         super().__init__(args)
-        encoder = None if fusion_type in {"fspu", "fspu_v2", "fspu_v3"} else build_event_encoder(
+        encoder = None if fusion_type in {"fspu", "fspu_v2", "fspu_v3", "fspu_v4"} else build_event_encoder(
             event_channels, self.D,
             name=getattr(args, "event_encoder", "simple"),
             pretrained_path=getattr(args, "event_pretrained_path", None),
@@ -49,7 +51,20 @@ class EventBackbone(Backbone):
         )
         self.stateful_frontend = fusion_type != "simple"
         self.recurrent_frontend = fusion_type in {"recurrent", "recurrent_warp"}
-        if fusion_type == "fspu_v3":
+        if fusion_type == "fspu_v4":
+            self.event_fusion = FSPUV4EventFusion(
+                event_channels, self.D, pretrained_path=getattr(args, "event_pretrained_path", None),
+                motion_dim=getattr(args, "fspu_motion_dim", 64),
+                hidden_dim=getattr(args, "fspu_hidden_dim", 128),
+                gate_bias=getattr(args, "obs_gate_init_bias", 3.5), with_cp=self.with_cp,
+                corr_radius=getattr(args, "fspu_corr_radius", 4),
+                align_groups=getattr(args, "fspu_align_groups", 8),
+                align_prev_offsets=getattr(args, "fspu_align_prev_offsets", 3),
+                align_max_offset=getattr(args, "fspu_align_max_offset", 6.0),
+                align_center_bias=getattr(args, "fspu_align_center_bias", 3.5),
+                static_mix_init_bias=getattr(args, "fspu_static_mix_init_bias", -2.0),
+                detach_prev_sample=getattr(args, "fspu_detach_prev_sample", False))
+        elif fusion_type == "fspu_v3":
             self.event_fusion = FSPUV3EventFusion(
                 event_channels, self.D, pretrained_path=getattr(args, "event_pretrained_path", None),
                 motion_dim=getattr(args, "fspu_motion_dim", 64),
@@ -73,6 +88,11 @@ class EventBackbone(Backbone):
                 flow_tv=getattr(args, "lambda_flow_tv", 0.01) > 0, **options)
         elif fusion_type == "faod":
             self.event_fusion = FAODEventFusion(event_channels, self.D, encoder=encoder)
+        elif fusion_type == "faod_preserve_gate":
+            self.event_fusion = FAODPreserveGateEventFusion(
+                event_channels, self.D, encoder=encoder, with_cp=self.with_cp,
+                rgb_gate_on_event_steps=getattr(args, "rgb_gate_on_event_steps", True),
+                gate_bias=getattr(args, "obs_gate_init_bias", 3.5))
         elif fusion_type == "faod_preserve":
             self.event_fusion = FAODPreserveEventFusion(
                 event_channels, self.D, encoder=encoder, with_cp=self.with_cp,
@@ -97,6 +117,8 @@ class EventBackbone(Backbone):
             self.event_fusion = EventFeatureFusion(event_channels, self.D, encoder=encoder)
 
     def create_state(self):
+        if isinstance(self.event_fusion, FSPUV4EventFusion):
+            return FSPUV4State()
         if isinstance(self.event_fusion, FSPUV3EventFusion):
             return FSPUV3State()
         if isinstance(self.event_fusion, FSPUV2EventFusion):
@@ -142,7 +164,8 @@ class EventBackbone(Backbone):
         anchors = state.anchor
         if indices.numel():
             images = video.reshape(batch * time, 3, height, width)[indices]
-            if isinstance(self.event_fusion, (FSPUEventFusion, FSPUV2EventFusion, FSPUV3EventFusion)) and not self.training:
+            if isinstance(self.event_fusion, (FSPUEventFusion, FSPUV2EventFusion, FSPUV3EventFusion,
+                                              FSPUV4EventFusion, FAODPreserveGateEventFusion)) and not self.training:
                 # Match streaming RGB batch size; adapter kernels otherwise round differently.
                 encoded_rgb = [self._encode_rgb(image[None]) for image in images]
                 anchors = tuple(torch.cat(scale, dim=0) for scale in zip(*encoded_rgb))
@@ -167,7 +190,8 @@ class EventBackbone(Backbone):
                 steps.append(features)
                 if return_spatial:
                     predictions.append(predicted)
-                flows.append(flow)
+                if flow is not None:
+                    flows.append(flow)
                 if logits is not None:
                     gate_logits.append(logits)
             else:
@@ -182,7 +206,7 @@ class EventBackbone(Backbone):
         tokens = self._to_tokens(self._add_position(features), batch, time)
         if return_aux:
             predicted = tuple(torch.stack(scale, dim=1).flatten(0, 1) for scale in zip(*predictions))
-            flows = tuple(torch.stack(scale, dim=1) for scale in zip(*flows))
+            flows = tuple(torch.stack(scale, dim=1) for scale in zip(*flows)) if flows else None
             logits = torch.stack(gate_logits, dim=1) if gate_logits else None
             return tokens, features, predicted, flows, logits
         return (tokens, features) if return_spatial else tokens

@@ -11,7 +11,8 @@ def memory_parameter(name):
 def build_ft_optimizer(model, args):
     parameters = [(name, parameter) for name, parameter in model.named_parameters()
                   if parameter.requires_grad]
-    if getattr(args, "freeze_rgb_tracker", False):
+    fusion_type = getattr(args, "event_fusion_type", None)
+    if getattr(args, "freeze_rgb_tracker", False) and fusion_type != "faod_preserve_gate":
         groups = []
         prefix = "backbone.event_fusion.encoder.fnet."
         for pretrained, lr in ((True, getattr(args, "event_encoder_lr", args.lr)),
@@ -24,7 +25,7 @@ def build_ft_optimizer(model, args):
     memory_lr = float(getattr(args, "memory_lr", args.lr))
     new_frontend_lr = getattr(args, "new_frontend_lr", None)
     event_encoder_lr = getattr(args, "event_encoder_lr", None)
-    if getattr(args, "event_fusion_type", None) in {"fspu", "fspu_v2", "fspu_v3"} and (
+    if fusion_type in {"fspu", "fspu_v2", "fspu_v3", "fspu_v4"} and (
             new_frontend_lr is not None or event_encoder_lr is not None):
         enc_prefix = "backbone.event_fusion.encoder.fnet."
         fe_prefix = "backbone.event_fusion."
@@ -46,6 +47,8 @@ def build_ft_optimizer(model, args):
         prefixes = tuple("backbone.event_fusion." + name for name in (
             "rgb8_proj.", "rgb8_gate.", "rgb4_proj.", "rgb4_gate.", "lstm.arrival_gates.",
         )) + ("distill_proj.",)
+        if fusion_type == "faod_preserve_gate":
+            prefixes = ("backbone.event_fusion.obs_gate.",)
         groups = []
         for is_new, lr in ((False, args.lr), (True, float(new_frontend_lr))):
             selected = [parameter for name, parameter in parameters if name.startswith(prefixes) == is_new]

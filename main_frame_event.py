@@ -26,6 +26,8 @@ from torch.utils.data import DataLoader, DistributedSampler
 
 from dataset.event_kubric_rgb import WeightedDistributedSampler, build_sources
 from dataset.frame_event_kubric import FrameEventKubric
+from model.event_fspu_v2 import clean_obs_gate_loss
+from model.event_fspu_v3 import coarse_flow_loss
 from model.loss import Loss_Function
 from model.trackon import Track_On2
 from utils.coord_utils import get_queries
@@ -81,6 +83,8 @@ def make_loader(args, training, rank=0, world_size=1):
         num_points=args.N if training else getattr(args, "val_points", args.N),
         crop_size=args.input_size,
         frame_interval=args.frame_interval,
+        frame_interval_weights=getattr(args, "frame_interval_weights", None),
+        rgb_degradation=getattr(args, "rgb_degradation", None),
         max_sequences=None if mixed_sources else (args.train_sequences if training else args.val_sequences),
         training=training,
         seed=args.seed,
@@ -333,7 +337,10 @@ def train_full(model, loader, val_loader, args, device, rank, logger, max_steps=
         (p for p in model.parameters() if p.requires_grad), lr=args.lr, weight_decay=args.wd
     )
     scheduler = get_scheduler(args, optimizer, loader, warmup=True)
-    scaler = torch.GradScaler(enabled=args.amp)
+    scaler = torch.GradScaler(enabled=args.amp, init_scale=float(getattr(args, "amp_init_scale", 65536)))
+    skip_nonfinite_grad = getattr(args, "skip_nonfinite_grad", False)
+    flow_weight = float(getattr(args, "lambda_flow_sup", 0.0))
+    gate_weight = float(getattr(args, "lambda_clean_gate", 0.0))
     loss_fn = Loss_Function(args)
     raw_model = model.module if isinstance(model, DistributedDataParallel) else model
     world_size = dist.get_world_size() if dist.is_initialized() else 1
@@ -345,7 +352,12 @@ def train_full(model, loader, val_loader, args, device, rank, logger, max_steps=
             flush=True,
         )
 
-    names = ("loss", "patch1", "patch2", "visibility", "offset", "uncertainty", "topk_uncertainty", "ranking")
+    tracking_names = ("patch1", "patch2", "visibility", "offset", "uncertainty", "topk_uncertainty", "ranking")
+    names = ("loss", *tracking_names)
+    if flow_weight > 0:
+        names += ("flow_sup_loss",)
+    if gate_weight > 0:
+        names += ("clean_gate_loss",)
     start_epoch = 0
     total_steps = 0
     best_aj = -1.0
@@ -389,6 +401,22 @@ def train_full(model, loader, val_loader, args, device, rank, logger, max_steps=
                     prediction = model(batch["video"], queries.clone(), events=batch["events"], img_ifnew=batch["img_ifnew"])
                     losses = loss_fn(prediction, batch["tracks"], batch["visibility"], queries[..., 0].long())
                     loss = sum(losses)
+                    if flow_weight > 0:
+                        flows = prediction.get("flow_predictions")
+                        flow_loss = (coarse_flow_loss(
+                            flows, batch["tracks"], batch["visibility"], batch.get("label_valid"),
+                            batch["img_ifnew"], 0, batch["video"].shape[-2:],
+                            beta=getattr(args, "flow_sup_beta", 1.0),
+                            scale_weights=getattr(args, "flow_scale_weights", (0.5, 0.5)))
+                            if flows is not None else loss.new_zeros(()))
+                        loss = loss + flow_weight * flow_loss
+                        losses = (*losses, flow_loss)
+                    if gate_weight > 0:
+                        logits = prediction.get("obs_gate_logits")
+                        gate_loss = (clean_obs_gate_loss(logits, batch["img_ifnew"], batch.get("rgb_degraded"), 0)
+                                     if logits is not None else loss.new_zeros(()))
+                        loss = loss + gate_weight * gate_loss
+                        losses = (*losses, gate_loss)
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"Non-finite loss at epoch {epoch + 1}, batch {batch_index + 1}")
                 scaler.scale(loss / window_size).backward()
@@ -400,17 +428,27 @@ def train_full(model, loader, val_loader, args, device, rank, logger, max_steps=
                 gradient_norm = torch.nn.utils.clip_grad_norm_(
                     (p for p in model.parameters() if p.requires_grad), max_norm=1.0
                 )
-                if not args.amp and not torch.isfinite(gradient_norm):
+                finite_norm = True
+                if skip_nonfinite_grad:
+                    finite = torch.isfinite(gradient_norm).to(device=device, dtype=torch.int32)
+                    if dist.is_initialized():
+                        dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+                    finite_norm = bool(finite.item())
+                elif not args.amp and not torch.isfinite(gradient_norm):
                     raise RuntimeError(f"Non-finite gradient at epoch {epoch + 1}, batch {batch_index + 1}")
                 previous_scale = scaler.get_scale()
-                scaler.step(optimizer)
-                scaler.update()
-                optimizer_updated = scaler.get_scale() >= previous_scale
+                if finite_norm:
+                    scaler.step(optimizer)
+                    scaler.update()
+                elif scaler.is_enabled():
+                    scaler.update(new_scale=previous_scale * scaler.get_backoff_factor())
+                optimizer_updated = finite_norm and scaler.get_scale() >= previous_scale
                 if optimizer_updated:
                     scheduler.step()
                 elif rank == 0:
+                    reason = "" if finite_norm else f" (non-finite grad norm={float(gradient_norm)})"
                     print(
-                        f"AMP skipped update at epoch {epoch + 1}, batch {batch_index + 1}; "
+                        f"AMP skipped update at epoch {epoch + 1}, batch {batch_index + 1}{reason}; "
                         f"scale {previous_scale:g} -> {scaler.get_scale():g}", flush=True
                     )
                 optimizer.zero_grad(set_to_none=True)
@@ -423,7 +461,10 @@ def train_full(model, loader, val_loader, args, device, rank, logger, max_steps=
                         dist.all_reduce(recent, op=dist.ReduceOp.SUM)
                     means = (recent / (recent_batches * world_size)).tolist()
                     if rank == 0:
-                        logger.training(total_steps, loss=means[0], components=dict(zip(names[1:], means[1:])))
+                        components = dict(zip(names[1:], means[1:]))
+                        logger.training(total_steps, loss=means[0],
+                                        components={name: components[name] for name in tracking_names},
+                                        metrics={name: components[name] for name in names[1 + len(tracking_names):]})
                         record = {
                             "epoch": epoch + 1, "step": total_steps,
                             "loss_recent": means[0],

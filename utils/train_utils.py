@@ -196,8 +196,10 @@ def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefix
     from model.event_fspu import FSPUEventFusion
     from model.event_fspu_v2 import FSPUV2EventFusion
     from model.event_fspu_v3 import FSPUV3EventFusion
+    from model.event_fspu_v4 import FSPUV4EventFusion
     from model.event_faod_stride4 import FAODStride4EventFusion
     from model.event_faod_preserve import FAODPreserveEventFusion
+    from model.event_faod_preserve_gate import FAODPreserveGateEventFusion
 
     raw = torch.load(checkpoint_path, map_location="cpu")
     state_dict = _strip_module_prefix(_extract_state_dict(raw))
@@ -211,6 +213,11 @@ def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefix
     frontend = getattr(getattr(model, "backbone", None), "event_fusion", None)
     prefix = "backbone.event_fusion."
     strict_fspu_v3 = False
+    if isinstance(frontend, FSPUV4EventFusion):
+        extra_allowed_missing_prefixes = tuple(p for p in extra_allowed_missing_prefixes
+                                               if not (p.startswith(prefix) or prefix.startswith(p)))
+        if not any(key.startswith(prefix) for key in state_dict):
+            extra_allowed_missing_prefixes += (prefix,)
     if isinstance(frontend, FSPUV3EventFusion):
         config = raw.get("config", {}) if isinstance(raw, dict) else {}
         source_fusion = config.get("event_fusion_type") if isinstance(config, dict) else None
@@ -244,11 +251,19 @@ def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefix
             extra_allowed_missing_prefixes += (prefix,)
     if isinstance(frontend, (FSPUEventFusion, FSPUV2EventFusion)):
         extra_allowed_missing_prefixes += (prefix,)
-    if isinstance(frontend, FAODPreserveEventFusion):
+    if isinstance(frontend, FAODPreserveGateEventFusion):
+        gate_prefix = prefix + "obs_gate."
+        expected_gate = any(key.startswith(gate_prefix) for key in state_dict)
+        extra_allowed_missing_prefixes = tuple(p for p in extra_allowed_missing_prefixes
+                                               if not (p.startswith(prefix) or prefix.startswith(p)))
+        if not expected_gate:
+            extra_allowed_missing_prefixes += (gate_prefix,)
+    elif isinstance(frontend, FAODPreserveEventFusion):
         extra_allowed_missing_prefixes += tuple(prefix + name for name in (
             "rgb8_proj.", "rgb8_gate.", "rgb4_proj.", "rgb4_gate.", "lstm.arrival_gates.",
         ))
-    if isinstance(frontend, FAODEventFusion) and any(key.startswith(prefix + "layers.") for key in state_dict):
+    if (isinstance(frontend, FAODEventFusion) and not isinstance(frontend, FAODPreserveGateEventFusion)
+            and any(key.startswith(prefix + "layers.") for key in state_dict)):
         # Transfer the FE encoders and tracker; the new FAOD fusion starts fresh.
         state_dict = OrderedDict((key, value) for key, value in state_dict.items()
                                  if not key.startswith(prefix) or key.startswith(prefix + "encoder."))

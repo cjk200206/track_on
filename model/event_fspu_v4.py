@@ -1,0 +1,199 @@
+"""Coarse-to-fine event prediction with grouped previous-frame sampling."""
+
+from dataclasses import dataclass
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
+
+from model.event_fspu import conv_block
+from model.event_fspu_v2 import PyramidETAPEncoder, flow_net, local_corr, norm_flow
+from model.event_motion import resize_warp, warp_features
+
+
+@dataclass
+class FSPUV4State:
+    anchor: tuple | None = None
+    prev_vis: tuple | None = None
+    flow8: torch.Tensor | None = None
+    hidden8: torch.Tensor | None = None
+    has_event: torch.Tensor | None = None
+    prev_e16: torch.Tensor | None = None
+    prev_step_has_event: torch.Tensor | None = None
+
+
+class SpatialConvGRU(nn.Module):
+    def __init__(self, hidden_dim, input_dim):
+        super().__init__()
+        self.gates = nn.Conv2d(hidden_dim + input_dim, 2 * hidden_dim, 3, padding=1)
+        self.candidate = nn.Conv2d(hidden_dim + input_dim, hidden_dim, 3, padding=1)
+
+    def forward(self, hidden, inputs):
+        reset, update = self.gates(torch.cat((hidden, inputs), dim=1)).sigmoid().chunk(2, dim=1)
+        candidate = self.candidate(torch.cat((reset * hidden, inputs), dim=1)).tanh()
+        return (1 - update) * hidden + update * candidate
+
+
+class FSPUV4EventFusion(nn.Module):
+    def __init__(self, event_channels, dim, pretrained_path=None, motion_dim=64, hidden_dim=128,
+                 gate_bias=3.5, with_cp=False, corr_radius=4, align_groups=8, align_prev_offsets=3,
+                 align_max_offset=6.0, align_center_bias=3.5, static_mix_init_bias=-2.0,
+                 detach_prev_sample=False):
+        super().__init__()
+        if align_groups < 1 or dim % align_groups or align_prev_offsets < 1:
+            raise ValueError("Expected positive groups dividing the feature dimension and at least one offset")
+        self.event_channels = event_channels
+        self.with_cp = with_cp
+        self.collect_flow_tv = False
+        self.hidden_dim = hidden_dim
+        self.corr_radius = corr_radius
+        self.align_groups = align_groups
+        self.align_prev_offsets = align_prev_offsets
+        self.align_max_offset = align_max_offset
+        self.detach_prev_sample = detach_prev_sample
+
+        c_e, c_h = motion_dim, hidden_dim
+        self.encoder = PyramidETAPEncoder(event_channels, c_e, pretrained_path, with_cp)
+        self.state_proj16 = conv_block(dim, c_e)
+        self.state_proj8 = conv_block(dim, c_e)
+        corr_dim = (2 * corr_radius + 1) ** 2 if corr_radius else 0
+        self.flow16_net = flow_net(2 * c_e + c_h + corr_dim, c_e)
+        self.flow16_head = nn.Conv2d(c_e, 2, 3, padding=1)
+        self.flow8_net = flow_net(2 * c_e + c_h + 2, c_e)
+        self.flow8_head = nn.Conv2d(c_e, 2, 3, padding=1)
+        self.hidden_gru = SpatialConvGRU(c_h, 2 * c_e + 2)
+        self.align_net = nn.Sequential(conv_block(2 * c_e + c_h + 4, 128), conv_block(128, 128, 3))
+        self.prev_offset_head = nn.Conv2d(128, 2 * align_groups * align_prev_offsets, 3, padding=1)
+        self.prev_weight_head = nn.Conv2d(128, align_groups * (align_prev_offsets + 1), 3, padding=1)
+        self.static_mix_head = nn.Conv2d(128, 1, 3, padding=1)
+        self.fuse8_in = conv_block(dim + c_e + c_h, 128)
+        self.fuse8_res = nn.Sequential(conv_block(128, 128, 3), conv_block(128, 128, 3))
+        self.fuse8_out = nn.Conv2d(128, dim, 1)
+        self.fuse4_in = conv_block(dim + 128 + c_e, 64)
+        self.fuse4_res = conv_block(64, 64, 3)
+        self.fuse4_out = nn.Conv2d(64, dim, 1)
+        self.obs_gate = nn.Sequential(conv_block(2 * dim + c_e, 64), conv_block(64, 64, 3), nn.Conv2d(64, 1, 1))
+        for layer in (self.flow16_head, self.flow8_head, self.prev_offset_head, self.prev_weight_head,
+                      self.static_mix_head, self.fuse8_out, self.fuse4_out, self.obs_gate[-1]):
+            nn.init.zeros_(layer.weight)
+            nn.init.zeros_(layer.bias)
+        nn.init.constant_(self.prev_weight_head.bias[::align_prev_offsets + 1], align_center_bias)
+        nn.init.constant_(self.static_mix_head.bias, static_mix_init_bias)
+        nn.init.constant_(self.obs_gate[-1].bias, gate_bias)
+
+    def encode_events(self, events):
+        if not self.training and len(events) > 1:
+            scales = tuple(torch.cat(scale) for scale in zip(*(self.encoder(frame[None]) for frame in events)))
+        else:
+            scales = self.encoder(events)
+        return (*scales, events.ne(0).flatten(1).any(dim=1))
+
+    def _update_with_logits(self, predicted, rgb, event, arrival, collect_logits):
+        indices = arrival.nonzero().flatten()
+        gate = event.new_zeros(event.shape[0], 1, *event.shape[-2:])
+        logits = gate if collect_logits else None
+        if indices.numel():
+            raw_logits = self.obs_gate(torch.cat((rgb[0][indices], predicted[0][indices], event[indices]), dim=1))
+            gate = gate.index_copy(0, indices, raw_logits.sigmoid())
+            if collect_logits:
+                logits = logits.index_copy(0, indices, raw_logits)
+        outputs = []
+        for prior, observation in zip(predicted, rgb):
+            weight = F.adaptive_avg_pool2d(gate, prior.shape[-2:])
+            outputs.append((1 - weight) * prior + weight * observation)
+        return tuple(outputs), logits
+
+    def _align_dual(self, anchor, prev, phi, velocity, offsets, alpha, beta, mask):
+        batch, dim, height, width = prev.shape
+        groups = self.align_groups
+        prev = prev.detach() if self.detach_prev_sample else prev
+        grouped = prev.reshape(batch * groups, dim // groups, height, width)
+        center = warp_features(prev, velocity).reshape(batch, groups, dim // groups, height, width)
+        aligned_prev = alpha[:, :, :1] * center
+        for index in range(self.align_prev_offsets):
+            shift = (velocity[:, None] + offsets[:, :, index]).reshape(batch * groups, 2, height, width)
+            shifted = warp_features(grouped, shift).reshape_as(center)
+            aligned_prev = aligned_prev + alpha[:, :, index + 1:index + 2] * shifted
+        aligned_anchor = warp_features(anchor, phi)
+        blended = (1 - beta) * aligned_anchor + beta * aligned_prev.reshape_as(anchor)
+        return torch.where(mask, blended, anchor)
+
+    def _alignment_parameters(self, features, mask):
+        batch, _, height, width = features.shape
+        groups, offsets = self.align_groups, self.align_prev_offsets
+        offset = self.align_max_offset * self.prev_offset_head(features).tanh() * mask
+        weights = self.prev_weight_head(features).reshape(batch, groups, offsets + 1, height, width)
+        beta = self.static_mix_head(features).sigmoid() * mask
+        return offset.reshape(batch, groups, offsets, 2, height, width), weights.softmax(dim=2), beta
+
+    def _advance(self, rgb, event, anchor, prev_vis, flow8, hidden8, prev_e16, corr_valid, active, arrival,
+                 collect_logits):
+        with torch.autocast(device_type=flow8.device.type, enabled=False):
+            e4, e8, e16 = event
+            mask = active[:, None, None, None]
+            inputs = (e16, self.state_proj16(prev_vis[2].detach()), F.avg_pool2d(hidden8, 2))
+            if self.corr_radius:
+                corr = local_corr(e16, prev_e16, self.corr_radius)
+                inputs += (corr * corr_valid[:, None, None, None],)
+            v16 = self.flow16_head(self.flow16_net(torch.cat(inputs, dim=1))) * mask
+            v8_init = resize_warp(v16, e8.shape[-2:])
+            ctx8 = self.state_proj8(warp_features(prev_vis[1].detach(), v8_init))
+            inputs = (e8, ctx8, warp_features(hidden8, v8_init), norm_flow(v8_init, 2.0))
+            v8 = v8_init + self.flow8_head(self.flow8_net(torch.cat(inputs, dim=1))) * mask
+            norm_v8 = norm_flow(v8, 2.0)
+            h8 = self.hidden_gru(warp_features(hidden8, v8), torch.cat((e8, ctx8, norm_v8), dim=1))
+            h8 = torch.where(mask, h8, hidden8)
+            phi8 = v8 + warp_features(flow8, v8)
+
+            align = self.align_net(torch.cat((e8, h8, ctx8, norm_flow(phi8, 2.0), norm_v8), dim=1))
+            offsets8, alpha8, beta8 = self._alignment_parameters(align, mask)
+            m8 = self._align_dual(anchor[1], prev_vis[1], phi8, v8, offsets8, alpha8, beta8, mask)
+            size4 = e4.shape[-2:]
+            offsets4 = resize_warp(offsets8.flatten(0, 2), size4).reshape(*offsets8.shape[:-2], *size4)
+            alpha4 = F.interpolate(alpha8.flatten(1, 2), size=size4, mode="bilinear", align_corners=False)
+            alpha4 = alpha4.reshape(*alpha8.shape[:-2], *size4)
+            beta4 = F.interpolate(beta8, size=size4, mode="bilinear", align_corners=False)
+            m4 = self._align_dual(anchor[0], prev_vis[0], resize_warp(phi8, size4), resize_warp(v8, size4),
+                                  offsets4, alpha4, beta4, mask)
+
+            z8 = self.fuse8_in(torch.cat((m8, e8, h8), dim=1))
+            z8 = z8 + self.fuse8_res(z8)
+            pred8 = m8 + self.fuse8_out(z8) * mask
+            z8_up = F.interpolate(z8, size=size4, mode="bilinear", align_corners=False)
+            z4 = self.fuse4_in(torch.cat((m4, z8_up, e4), dim=1))
+            z4 = z4 + self.fuse4_res(z4)
+            pred4 = m4 + self.fuse4_out(z4) * mask
+            low_res = (torch.where(mask, warp_features(value, resize_warp(phi8, value.shape[-2:])), value)
+                       for value in anchor[2:])
+            predicted = (pred4, pred8, *low_res)
+            outputs, logits = self._update_with_logits(predicted, rgb, e4, arrival, collect_logits)
+        return outputs, predicted, h8, (v16, v8, phi8), logits
+
+    def step(self, rgb_features, event_features, img_ifnew, state, return_aux=False):
+        rgb = tuple(value.float() for value in rgb_features)
+        e4, e8, e16, step_has_event = event_features
+        collect_logits = return_aux and self.training
+        arrival = img_ifnew[:, None, None, None]
+        if state.anchor is None:
+            outputs = predicted = rgb
+            h8 = e8.new_zeros(e8.shape[0], self.hidden_dim, *e8.shape[-2:])
+            active = torch.zeros_like(step_has_event)
+            v8 = torch.zeros_like(e8[:, :2])
+            flows = (torch.zeros_like(e16[:, :2]), v8, v8)
+            logits = e4.new_zeros(e4.shape[0], 1, *e4.shape[-2:]) if collect_logits else None
+            state.anchor = rgb
+            e16, step_has_event = torch.zeros_like(e16), active
+        else:
+            active = state.has_event | step_has_event
+            inputs = (rgb, (e4, e8, e16), state.anchor, state.prev_vis, state.flow8, state.hidden8,
+                      state.prev_e16, state.prev_step_has_event & step_has_event, active, img_ifnew, collect_logits)
+            if self.with_cp and self.training and torch.is_grad_enabled():
+                outputs, predicted, h8, flows, logits = checkpoint(self._advance, *inputs, use_reentrant=False)
+            else:
+                outputs, predicted, h8, flows, logits = self._advance(*inputs)
+            state.anchor = tuple(torch.where(arrival, value, old) for value, old in zip(outputs, state.anchor))
+        state.prev_vis, state.hidden8, state.has_event = outputs[:3], h8, active
+        state.flow8 = torch.where(arrival, 0.0, flows[-1])
+        state.prev_e16, state.prev_step_has_event = e16, step_has_event
+        return (outputs, predicted, (*flows, active), logits) if return_aux else outputs

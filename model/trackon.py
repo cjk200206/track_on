@@ -16,8 +16,10 @@ from model.trajectory_history import TrajectoryHistoryScorer, trajectory_entry
 from model.candidate_history import CandidateHistoryScorer
 from model.point_memory import PointMemory, RGBMemoryReader, read_memory, resize_time_embedding
 from model.feature_distillation import dense_feature_loss
+from model.event_faod_preserve_gate import FAODPreserveGateEventFusion
 from model.event_fspu_v2 import FSPUV2EventFusion
 from model.event_fspu_v3 import FSPUV3EventFusion
+from model.event_fspu_v4 import FSPUV4EventFusion
 
 from utils.coord_utils import indices_to_coords
 
@@ -325,7 +327,9 @@ class Track_On2(nn.Module):
                 _state["frontend"] = self.backbone.create_state()
             frontend_state = _state["frontend"]
         fusion = getattr(self.backbone, "event_fusion", None)
-        return_aux = isinstance(fusion, (FSPUV2EventFusion, FSPUV3EventFusion)) and self.training and torch.is_grad_enabled()
+        supports_aux = isinstance(fusion, (FSPUV2EventFusion, FSPUV3EventFusion, FSPUV4EventFusion,
+                                            FAODPreserveGateEventFusion))
+        return_aux = supports_aux and self.training and torch.is_grad_enabled()
         backbone_output = self._backbone_features(
             video, events=events, img_ifnew=img_ifnew, frontend_state=frontend_state,
             return_spatial=teacher_features is not None, return_aux=return_aux)
@@ -334,10 +338,10 @@ class Track_On2(nn.Module):
         elif teacher_features is not None:
             backbone_output, spatial_features = backbone_output
         f4, f8, f16, f32 = backbone_output
-        fspu_v3 = isinstance(fusion, FSPUV3EventFusion)
-        if (teacher_features is not None or fspu_v3) and self.backbone.with_cp and self.training and torch.is_grad_enabled():
+        framewise_fpn = isinstance(fusion, (FSPUV3EventFusion, FSPUV4EventFusion, FAODPreserveGateEventFusion))
+        if (teacher_features is not None or framewise_fpn) and self.backbone.with_cp and self.training and torch.is_grad_enabled():
             f_fused = checkpoint(self.fpn, f4, f8, f16, f32, use_reentrant=False)
-        elif fspu_v3 and not self.training and T > 1:
+        elif framewise_fpn and not self.training and T > 1:
             # Match the streaming convolution kernels before discrete patch selection.
             f_fused = torch.cat([self.fpn(f4[:, t:t + 1], f8[:, t:t + 1], f16[:, t:t + 1], f32[:, t:t + 1])
                                  for t in range(T)], dim=1)
@@ -487,8 +491,10 @@ class Track_On2(nn.Module):
                 distill = (1 - weight) * distill + weight * pred_distill
             out["distill_loss"] = distill
         if return_aux:
-            out["flow_predictions"] = flows
-            out["obs_gate_logits"] = gate_logits
+            if flows is not None:
+                out["flow_predictions"] = flows
+            if gate_logits is not None:
+                out["obs_gate_logits"] = gate_logits
             if getattr(fusion, "collect_flow_tv", False):
                 vel = flows[2]
                 diff = (vel[..., 1:] - vel[..., :-1], vel[..., 1:, :] - vel[..., :-1, :])
