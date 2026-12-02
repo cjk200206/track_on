@@ -40,6 +40,9 @@ class RGBDegradation:
             for index in sorted(selected)[:count]:
                 self.hard[int(steps[index])] = int(rng.choice(3))
 
+    def is_hard_degraded(self, step: int) -> bool:
+        return bool(step != 0 and int(step) in self.hard)
+
     def _color(self, image):
         image = np.clip(image, 0, 255)
         for transform, parameters in self.transforms:

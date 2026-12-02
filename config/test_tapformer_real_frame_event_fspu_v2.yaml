@@ -2,8 +2,8 @@
 dataset_root: /remote-home/share/cjk/track_on/data/TAPFormer_Dataset
 input_mode: frame_event
 model_config: config/train_frame_event_fspu_v2_stage0_frozen.yaml
-checkpoint: outputs/frame_event_fspu_v2_stage0_frozen/RUN/best_pseudo.pt
-output_dir: outputs/real_tapformer_frame_event_fspu_v2_stage0_frozen/RUN
+checkpoint: outputs/frame_event_fspu_v2_stage0_frozen/20261128_000856_701599/best_pseudo.pt
+output_dir: outputs/real_tapformer_frame_event_fspu_v2_stage0_frozen/20261128_000856_701599
 csv_filename: summary.csv
 sequences:
   InivTAP:

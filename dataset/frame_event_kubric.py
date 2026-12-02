@@ -196,6 +196,7 @@ class FrameEventKubric(Dataset):
         frames = []
         event_maps = []
         new_frame = []
+        rgb_degraded = np.zeros(length, dtype=np.bool_)
         previous_rgb_index = None
         for step, (interval, annotation_index) in enumerate(zip(interval_indices, annotation_indices)):
             # A new RGB observation arrives every frame_interval event steps.
@@ -203,6 +204,7 @@ class FrameEventKubric(Dataset):
             if rgb_index != previous_rgb_index:
                 rgb = read_rgb(rgb_index)
                 if degradation is not None:
+                    rgb_degraded[step] = degradation.is_hard_degraded(step)
                     rgb = degradation(rgb, step, lambda offset: read_rgb(max(1, rgb_index - offset)))
                 previous_rgb_index = rgb_index
             frames.append(rgb)
@@ -223,6 +225,7 @@ class FrameEventKubric(Dataset):
             "tracks": torch.from_numpy(np.ascontiguousarray(tracks[:, selected])).float(),
             "visibility": torch.from_numpy(np.ascontiguousarray(visible[:, selected])),
             "img_ifnew": torch.tensor(new_frame, dtype=torch.bool),
+            "rgb_degraded": torch.from_numpy(rgb_degraded),
             "frame_indices": torch.from_numpy(annotation_indices.copy()),
         }
         if self.feature_distill:

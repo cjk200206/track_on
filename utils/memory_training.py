@@ -23,6 +23,25 @@ def build_ft_optimizer(model, args):
         return torch.optim.AdamW(groups, weight_decay=args.wd)
     memory_lr = float(getattr(args, "memory_lr", args.lr))
     new_frontend_lr = getattr(args, "new_frontend_lr", None)
+    event_encoder_lr = getattr(args, "event_encoder_lr", None)
+    if getattr(args, "event_fusion_type", None) in {"fspu", "fspu_v2", "fspu_v3"} and (
+            new_frontend_lr is not None or event_encoder_lr is not None):
+        enc_prefix = "backbone.event_fusion.encoder.fnet."
+        fe_prefix = "backbone.event_fusion."
+        existing = [p for name, p in parameters if not name.startswith(fe_prefix) and not name.startswith("distill_proj.")]
+        event_enc = [p for name, p in parameters if name.startswith(enc_prefix)]
+        frontend = [p for name, p in parameters
+                    if (name.startswith(fe_prefix) and not name.startswith(enc_prefix))
+                    or name.startswith("distill_proj.")]
+        groups = []
+        for group_name, selected, lr in (
+            ("existing", existing, args.lr),
+            ("event_encoder", event_enc, args.lr if event_encoder_lr is None else event_encoder_lr),
+            ("new_frontend", frontend, args.lr if new_frontend_lr is None else new_frontend_lr),
+        ):
+            if selected:
+                groups.append({"params": selected, "lr": float(lr), "name": group_name})
+        return torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd)
     if new_frontend_lr is not None:
         prefixes = tuple("backbone.event_fusion." + name for name in (
             "rgb8_proj.", "rgb8_gate.", "rgb4_proj.", "rgb4_gate.", "lstm.arrival_gates.",
@@ -82,7 +101,7 @@ def training_clip(batch, length):
     first_query = batch["queries"][..., 0].amin(dim=1).max().item()
     length = min(batch["video"].shape[1], max(length, int(first_query) + 2))
     temporal = {"video", "events", "tracks", "visibility", "label_valid",
-                "img_ifnew", "frame_indices", "timestamps_us"}
+                "img_ifnew", "rgb_degraded", "frame_indices", "timestamps_us"}
     result = {key: value[:, :length] if key in temporal else value for key, value in batch.items()}
     if "teacher_video" in result:
         result["teacher_video"] = result["teacher_video"][:, :length - prefix]
@@ -93,7 +112,7 @@ def supervised_clip(batch):
     """Align targets and query times with the model's post-warmup outputs."""
     prefix = int(batch["warmup_steps"][0]) if "warmup_steps" in batch else 0
     temporal = {"video", "events", "tracks", "visibility", "label_valid",
-                "img_ifnew", "frame_indices", "timestamps_us"}
+                "img_ifnew", "rgb_degraded", "frame_indices", "timestamps_us"}
     result = {key: value[:, prefix:] if key in temporal else value for key, value in batch.items()}
     result["queries"] = batch["queries"].clone()
     result["queries"][..., 0] -= prefix

@@ -331,6 +331,7 @@ class FrameEventReal(Dataset):
         tracks = np.where(valid[..., None], tracks, 0).astype(np.float32)
         height, width = args.input_size
         length = len(rows)
+        rgb_degraded = np.zeros(length, dtype=np.bool_)
         video = np.empty((length, 3, height, width), dtype=np.float32)
         events = np.empty((length, 10, height, width), dtype=np.float32)
         events[0] = 0  # Discard events before this clip's RGB/query initialization.
@@ -375,6 +376,8 @@ class FrameEventReal(Dataset):
                         clean = degradation.apply_color(clean)
                     teacher_frames.append(clean.transpose(2, 0, 1))
                 if new_rgb[step]:
+                    rgb_degraded[step] = ((degradation is not None and degradation.is_hard_degraded(step))
+                                          or (blur_frames > 1 and step > 0))
                     # Skip temporal blur at query initialization; held RGB is reused on event steps.
                     rgb = (read_temporal_blur(path, raw_rgb, blur_frames, (width, height))
                            if blur_frames > 1 and step else cv2.resize(raw_rgb, (width, height)))
@@ -397,7 +400,7 @@ class FrameEventReal(Dataset):
             "video": torch.from_numpy(video), "events": torch.from_numpy(events),
             "tracks": torch.from_numpy(tracks), "queries": torch.from_numpy(queries),
             "visibility": torch.from_numpy(visibility.copy()), "label_valid": torch.from_numpy(valid),
-            "img_ifnew": torch.from_numpy(new_rgb),
+            "img_ifnew": torch.from_numpy(new_rgb), "rgb_degraded": torch.from_numpy(rgb_degraded),
             "frame_indices": torch.tensor(timing["frame_indices"]),
             "timestamps_us": torch.tensor(timing["timestamps_us"]),
         }

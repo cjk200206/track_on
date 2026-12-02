@@ -195,6 +195,7 @@ def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefix
     from model.event_faod import FAODEventFusion
     from model.event_fspu import FSPUEventFusion
     from model.event_fspu_v2 import FSPUV2EventFusion
+    from model.event_fspu_v3 import FSPUV3EventFusion
     from model.event_faod_stride4 import FAODStride4EventFusion
     from model.event_faod_preserve import FAODPreserveEventFusion
 
@@ -209,6 +210,38 @@ def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefix
 
     frontend = getattr(getattr(model, "backbone", None), "event_fusion", None)
     prefix = "backbone.event_fusion."
+    strict_fspu_v3 = False
+    if isinstance(frontend, FSPUV3EventFusion):
+        config = raw.get("config", {}) if isinstance(raw, dict) else {}
+        source_fusion = config.get("event_fusion_type") if isinstance(config, dict) else None
+        strict_fspu_v3 = (source_fusion in {"fspu_v2", "fspu_v3"}
+                          or any(key.startswith(prefix) for key in state_dict))
+        if strict_fspu_v3:
+            legacy = tuple(prefix + name for name in (
+                "state_proj4.", "flow4_net.", "flow4_head.", "refine8.", "refine4.",
+            ))
+            new = tuple(prefix + name for name in (
+                "align_net.", "align_offset_head.", "align_weight_head.",
+                "fuse8_in.", "fuse8_res.", "fuse8_out.", "fuse4_in.", "fuse4_res.", "fuse4_out.",
+            ))
+            warm_start = source_fusion != "fspu_v3" and not any(key.startswith(new) for key in state_dict)
+            if warm_start:
+                state_dict = OrderedDict((key, value) for key, value in state_dict.items()
+                                         if not key.startswith(legacy))
+            extra_allowed_missing_prefixes = new if warm_start else ()
+            expected = model.state_dict()
+            missing = [key for key in expected if key not in state_dict
+                       and not key.startswith(extra_allowed_missing_prefixes)]
+            unexpected = [key for key in state_dict if key not in expected]
+            wrong_shape = [key for key in expected.keys() & state_dict.keys()
+                           if expected[key].shape != state_dict[key].shape]
+            if missing or unexpected or wrong_shape:
+                raise RuntimeError(f"FSPU-v3 checkpoint mismatch: missing={missing}, "
+                                   f"unexpected={unexpected}, wrong_shape={sorted(wrong_shape)}")
+            if warm_start:
+                print("Warm-starting FSPU-v3 from FSPU-v2 tracker and shared frontend weights")
+        else:
+            extra_allowed_missing_prefixes += (prefix,)
     if isinstance(frontend, (FSPUEventFusion, FSPUV2EventFusion)):
         extra_allowed_missing_prefixes += (prefix,)
     if isinstance(frontend, FAODPreserveEventFusion):
@@ -233,8 +266,10 @@ def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefix
     if unexpected:
         raise RuntimeError(f"Unexpected keys in checkpoint (not present in model): {unexpected}")
 
-    allowed_missing_prefixes = (ALLOWED_MISSING_PREFIXES + tuple(extra_allowed_missing_prefixes)
-                                + tuple(getattr(model, "pretrained_memory_prefixes", ())))
+    allowed_missing_prefixes = tuple(extra_allowed_missing_prefixes)
+    if not strict_fspu_v3:
+        allowed_missing_prefixes = (ALLOWED_MISSING_PREFIXES + allowed_missing_prefixes
+                                    + tuple(getattr(model, "pretrained_memory_prefixes", ())))
     disallowed_missing = [
         k for k in missing
         if not any(k.startswith(pfx) for pfx in allowed_missing_prefixes)

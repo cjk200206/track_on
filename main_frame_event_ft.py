@@ -37,7 +37,8 @@ from dataset.frame_event_real import FrameEventReal, real_source_args
 from dataset.frame_event_index import load_real_index, load_synthetic_index
 from dataset.frame_event_kubric import FrameEventKubric
 from dataset.frame_event_mixed import MixedFrameEventDataset, MixedFrameEventSampler, WeightedSourceSampler
-from model.event_fspu_v2 import track_flow_loss
+from model.event_fspu_v2 import FSPUV2EventFusion, clean_obs_gate_loss, track_flow_loss
+from model.event_fspu_v3 import FSPUV3EventFusion, coarse_flow_loss
 from model.loss import Loss_Function
 from utils.tensorboard_utils import FrameEventTensorBoard
 from utils.train_utils import get_scheduler, load_args_from_yaml, load_pretrained_weights
@@ -376,6 +377,10 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
     optimizer = build_ft_optimizer(raw_model, args)
     scheduler = get_scheduler(args, optimizer, loader, warmup=getattr(args, "warmup_ratio", 0) > 0)
     stages = MemoryTrainingSchedule(raw_model, args)
+    fusion = raw_model.backbone.event_fusion
+    fspu_v3 = isinstance(fusion, FSPUV3EventFusion)
+    refine_warmup = (int(getattr(args, "fspu_refine_warmup_epochs", 0))
+                     if isinstance(fusion, FSPUV2EventFusion) else 0)
     scaler = torch.GradScaler(enabled=args.amp, init_scale=float(getattr(args, "amp_init_scale", 65536)))
     loss_fn = RealFineTuneLoss(args)
     mixed = getattr(args, "syn_real_training", False)
@@ -389,9 +394,13 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
     successful_updates = 0
     distill_config = getattr(args, "feature_distill", {})
     flow_metrics = {"fspu": ("flow_tv_loss",),
-                    "fspu_v2": ("flow_tv_loss", "flow_sup_loss")}.get(args.event_fusion_type, ())
+                    "fspu_v2": ("flow_tv_loss", "flow_sup_loss"),
+                    "fspu_v3": ("flow_sup_loss",)}.get(args.event_fusion_type, ())
     if args.event_fusion_type == "fspu_v2" and distill_config.get("enabled", False):
         flow_metrics += ("pred_distill_loss", "post_distill_loss")
+    clean_gate_weight = float(getattr(args, "lambda_clean_gate", 0.0))
+    if isinstance(fusion, (FSPUV2EventFusion, FSPUV3EventFusion)) and clean_gate_weight > 0:
+        flow_metrics += ("clean_gate_loss",)
     teacher = None
     distill_weight = float(distill_config.get("lambda_distill", 2.0))
     if distill_config.get("enabled", False):
@@ -444,6 +453,8 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
             break
         loader.sampler.set_epoch(epoch)
         model.train()
+        if refine_warmup:
+            fusion.refine_enabled = epoch >= refine_warmup
         optimizer.zero_grad(set_to_none=True)
         window = None
         window_batches = 0
@@ -461,6 +472,10 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
             syn_weight, real_weight = mixture_weights(args, epoch, batch_index, len(loader))
             length = stages.apply(successful_updates)
             phase = stages.phase(successful_updates)
+            if refine_warmup:
+                train_refine = fusion.refine_enabled and (stages.freeze_rgb_tracker or phase != "adaptation")
+                fusion.refine4.requires_grad_(train_refine)
+                fusion.refine8.requires_grad_(train_refine)
             if phase != previous_phase:
                 if rank == 0:
                     print(f"Training phase: {phase}, successful_updates={successful_updates}, T={length}", flush=True)
@@ -479,11 +494,25 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
                     out = model(batch["video"], batch["queries"].clone(), events=batch["events"],
                                 img_ifnew=batch["img_ifnew"], p_mask=args.memory_mask_probability,
                                 warmup_steps=prefix, teacher_features=teacher_features)
-                    if "flow_predictions" in out:
+                    if fspu_v3:
+                        out["flow_sup_loss"] = coarse_flow_loss(
+                            out.pop("flow_predictions"), batch["tracks"], batch["visibility"],
+                            batch.get("label_valid"), batch["img_ifnew"], prefix, batch["video"].shape[-2:],
+                            beta=getattr(args, "flow_sup_beta", 1.0),
+                            scale_weights=getattr(args, "flow_scale_weights", (0.5, 0.5)))
+                    elif "flow_predictions" in out:
                         out["flow_sup_loss"] = track_flow_loss(
                             out.pop("flow_predictions"), batch["tracks"], batch["visibility"],
                             batch.get("label_valid"), batch["img_ifnew"], prefix, batch["video"].shape[-2:],
-                            beta=getattr(args, "flow_sup_beta", 1.0))
+                            beta=getattr(args, "flow_sup_beta", 1.0),
+                            scale_weights=getattr(args, "flow_scale_weights", (0.25, 0.25, 0.5)),
+                            mag_weight_alpha=getattr(args, "flow_mag_weight_alpha", 0.0),
+                            mag_weight_max=getattr(args, "flow_mag_weight_max", 4.0))
+                    gate_logits = out.pop("obs_gate_logits", None)
+                    if gate_logits is not None and clean_gate_weight > 0:
+                        out["clean_gate_loss"] = clean_obs_gate_loss(
+                            gate_logits, batch["img_ifnew"], batch.get("rgb_degraded"), prefix)
+                    del gate_logits
                     batch = supervised_clip(batch)
                     if synthetic:
                         parts = dict(zip(synthetic_names, synthetic_loss_fn(
@@ -502,6 +531,8 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
                         loss = loss + float(getattr(args, "lambda_flow_sup", 1.0)) * out["flow_sup_loss"]
                     if "flow_tv_loss" in out:
                         loss = loss + float(getattr(args, "lambda_flow_tv", 0.01)) * out["flow_tv_loss"]
+                    if "clean_gate_loss" in out:
+                        loss = loss + clean_gate_weight * out["clean_gate_loss"]
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"Non-finite FT loss at epoch={epoch}, batch={batch_index}")
                 scaler.scale(loss / window_size).backward()
@@ -742,8 +773,10 @@ def main():
             raise ValueError("updates_per_epoch must be a positive integer")
         for source in args.real_sources:
             real_source_args(args, source)
-    if args.event_fusion_type not in {"recurrent", "faod", "faod_stride4", "faod_preserve", "fspu", "fspu_v2"} or args.event_channels != 10:
+    if args.event_fusion_type not in {"recurrent", "faod", "faod_stride4", "faod_preserve", "fspu", "fspu_v2", "fspu_v3"} or args.event_channels != 10:
         raise ValueError("This entry expects a recurrent, FAOD or FSPU 10-channel FE model")
+    if args.event_fusion_type == "fspu_v3" and getattr(args, "feature_distill", {}).get("enabled", False):
+        raise ValueError("FSPU-v3 requires feature_distill.enabled=false")
     if (int(getattr(args, "adaptation_steps", 0)) < 0
             or not 2 <= int(getattr(args, "adaptation_T", args.T)) <= args.T
             or not math.isfinite(float(getattr(args, "memory_lr", args.lr)))
