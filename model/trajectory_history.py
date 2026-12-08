@@ -43,7 +43,7 @@ class TrajectoryHistoryScorer(nn.Module):
         displacement[:, 1:] = (positions[:, 1:] - positions[:, :-1]) * (
             valid[:, 1:] & valid[:, :-1])[..., None]
         encoded = torch.cat(((positions - last[:, None]) * valid[..., None], displacement,
-                             history[..., 2:] * valid[..., None], valid[..., None]), dim=-1)
+                             history[..., 2:4] * valid[..., None], valid[..., None]), dim=-1)
         context = self.history_encoder(encoded.flatten(1))
         current = self.query_projections[stage](F.layer_norm(query[0], (query.shape[-1],)))
         coefficients = self.score_heads[stage](torch.cat((context, current), dim=-1)).float()
@@ -61,9 +61,18 @@ class TrajectoryHistoryScorer(nn.Module):
         return correlation + bias[None].to(correlation.dtype)
 
 
-def trajectory_entry(position, visibility, uncertainty, size):
-    """xy normalized by width/height, followed by continuous probabilities."""
+def trajectory_entry(position, visibility, uncertainty, size, is_rgb=None, obs_gate=None):
+    """Pack normalized coordinates and quality into detached point history."""
     height, width = size
+    if is_rgb is not None or obs_gate is not None:
+        position, visibility, uncertainty = (value.detach().float() for value in (position, visibility, uncertainty))
+        modality = torch.as_tensor(is_rgb if is_rgb is not None else 1.0, device=position.device,
+                                   dtype=torch.float32).expand_as(visibility)
+        gate = torch.as_tensor(obs_gate if obs_gate is not None else modality, device=position.device,
+                               dtype=torch.float32).expand_as(visibility)
+        quality = (modality[..., None], gate[..., None])
+    else:
+        quality = ()
     scale = position.new_tensor([width, height])
     return torch.cat((position / scale, visibility.sigmoid()[..., None],
-                      uncertainty.sigmoid()[..., None]), dim=-1).detach()
+                      uncertainty.sigmoid()[..., None], *quality), dim=-1).detach()

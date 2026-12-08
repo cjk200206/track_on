@@ -4,7 +4,6 @@ from model.adaptive_trackon import build_tracker
 import torch.nn.functional as F
 from utils.coord_utils import get_points_on_a_grid
 from utils.train_utils import load_pretrained_weights
-from model.trajectory_history import trajectory_entry
 from model.point_memory import PointMemory
 
 
@@ -87,6 +86,8 @@ class Predictor(torch.nn.Module):
         self.W = self.model.input_size[1]
         self.device = None
         self.frontend_state = self.model.backbone.create_state()
+        self.prev_xy = None
+        self.has_prev = None
 
     def init_queries(self, frame_features, queries, H_in, W_in):
         """
@@ -106,10 +107,7 @@ class Predictor(torch.nn.Module):
         N_new = queries.shape[0]
 
         # === Scale coordinates to [-1, 1] range ===
-        query_coords_norm = queries.clone()
-        query_coords_norm[:, 0] = query_coords_norm[:, 0] / W_in  # x
-        query_coords_norm[:, 1] = query_coords_norm[:, 1] / H_in  # y
-        query_coords_norm = query_coords_norm * 2 - 1  # to [-1, 1]
+        query_coords_norm = self.model.coords_to_grid_norm(queries, H_in, W_in)
         # === === ===
 
         # === Sample query features (using pre-extracted features) ===
@@ -132,15 +130,24 @@ class Predictor(torch.nn.Module):
             self.q_init = queries_buffer
             if self.memory is None:
                 self.memory = PointMemory.empty(self.q_init, capacity, self.model.M,
-                                                self.model.D, self.model.uses_history)
+                                                self.model.D, self.model.uses_history, self.model.history_dim)
                 if self.model.rgb_memory_size:
                     self.rgb_memory = PointMemory.empty(self.q_init, capacity, self.model.rgb_memory_size,
-                                                        self.model.D, self.model.uses_history)
+                                                        self.model.D, self.model.uses_history, self.model.history_dim)
             else:
                 self.memory = self.memory.grow(capacity)
                 if self.rgb_memory is not None:
                     self.rgb_memory = self.rgb_memory.grow(capacity)
+            if self.model.reranking_head.flow_augmented:
+                prev_xy = torch.zeros(capacity, 2, device=device)
+                has_prev = torch.zeros(capacity, device=device, dtype=torch.bool)
+                if self.prev_xy is not None:
+                    prev_xy[:self.N], has_prev[:self.N] = self.prev_xy[:self.N], self.has_prev[:self.N]
+                self.prev_xy, self.has_prev = prev_xy, has_prev
             self.capacity = capacity
+        if self.prev_xy is not None:
+            self.prev_xy[self.N:required] = self.model.input_to_model_coords(queries.detach().float(), H_in, W_in)
+            self.has_prev[self.N:required] = False
         self.q_init[self.N:required] = q_new
         self.N = required
         self.device = device
@@ -179,7 +186,8 @@ class Predictor(torch.nn.Module):
 
         # Track using pre-extracted features (use only active queries)
         frame_features = (f4_t, f8_t, f16_t, f32_t, f_fused_t)
-        p, v_logit, q_new, u_logit = self.model.track_frame(
+        use_model_coords = self.prev_xy is not None or self.model.modality_memory_reliability
+        result = self.model.track_frame(
             self.q_init[:self.N],
             self.temporal_mask[:self.N],
             self.point_memory[:self.N],
@@ -189,18 +197,30 @@ class Predictor(torch.nn.Module):
             trajectory_history=None if self.trajectory_history is None else self.trajectory_history[:self.N],
             return_uncertainty=True,
             rgb_memory=None if self.rgb_memory is None else self.rgb_memory.select(slice(0, self.N)),
+            prev_xy=None if self.prev_xy is None else self.prev_xy[:self.N],
+            has_prev=None if self.has_prev is None else self.has_prev[:self.N],
+            v8=getattr(self.frontend_state, "last_v8", None),
+            return_model_coords=use_model_coords,
         )
+        p, v_logit, q_new, u_logit = result[:4]
+        p_model = result[4] if use_model_coords else self.model.input_to_model_coords(p, H, W)
+        if self.prev_xy is not None:
+            self.prev_xy[:self.N] = p_model.detach()
+            self.has_prev[:self.N] = True
 
-        entry = (trajectory_entry(p, v_logit, u_logit, (H, W)) if self.model.uses_history else None)
+        if self.model.modality_memory_reliability:
+            gate4 = getattr(self.frontend_state, "last_gate4", None)
+            entry = self.model._history_entry(p_model, v_logit, u_logit, self.model.input_size, new_rgb, gate4)
+        else:
+            entry = self.model._history_entry(p, v_logit, u_logit, (H, W))
         # Update active points only; unused capacity stays empty for future queries.
         write_rgb = new_rgb or self.rgb_write_mode == "every_step"
         for bank, write in ((self.memory, True), (self.rgb_memory, write_rgb)):
             if bank is not None and write:
                 value = q_new
                 if bank is self.rgb_memory:
-                    scale = p.new_tensor([self.model.W / W, self.model.H / H])
                     value = self.model._rgb_memory_value(
-                        self.q_init[:self.N], q_new, frame_features[:4], p * scale)
+                        self.q_init[:self.N], q_new, frame_features[:4], p_model)
                 updated = bank.select(slice(0, self.N)).append(value, entry)
                 bank.values[:self.N] = updated.values
                 bank.mask[:self.N] = updated.mask

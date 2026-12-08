@@ -15,17 +15,17 @@ class PointMemory:
     history: torch.Tensor | None = None
 
     @classmethod
-    def empty(cls, reference, count, size, dim, with_history=False):
+    def empty(cls, reference, count, size, dim, with_history=False, history_dim=4):
         values = reference.new_zeros(count, size, dim, dtype=torch.float32)
         mask = torch.ones(count, size, device=reference.device, dtype=torch.bool)
-        history = values.new_zeros(count, size, 4) if with_history else None
+        history = values.new_zeros(count, size, history_dim) if with_history else None
         return cls(values, mask, history)
 
     def select(self, points):
         return PointMemory(self.values[points], self.mask[points],
                            None if self.history is None else self.history[points])
 
-    def append(self, query, entry=None, active=None):
+    def append(self, query, entry=None, active=None, history_dim=None):
         """Return new storage; retain gradients through queries, never through scores."""
         if active is None:
             active = torch.ones(self.values.shape[0], device=query.device, dtype=torch.bool)
@@ -37,17 +37,20 @@ class PointMemory:
         if self.history is not None:
             if entry is None:
                 raise ValueError("Memory reliability/history requires a matching history entry")
-            latest = self.history.new_zeros(self.values.shape[0], 1, 4)
+            dim = self.history.shape[-1] if history_dim is None else history_dim
+            latest = self.history.new_zeros(self.values.shape[0], 1, dim)
             latest[active, 0] = entry.detach().to(latest.dtype)
             history = torch.cat((self.history[:, 1:], latest), dim=1)
         return PointMemory(values, mask, history)
 
-    def grow(self, count):
+    def grow(self, count, history_dim=None):
         extra = count - self.values.shape[0]
         if extra <= 0:
             return self
+        if history_dim is None:
+            history_dim = self.history.shape[-1] if self.history is not None else 4
         padding = self.empty(self.values, extra, self.values.shape[1],
-                             self.values.shape[-1], self.history is not None)
+                             self.values.shape[-1], self.history is not None, history_dim)
         return PointMemory(torch.cat((self.values, padding.values)),
                            torch.cat((self.mask, padding.mask)),
                            None if self.history is None else torch.cat((self.history, padding.history)))

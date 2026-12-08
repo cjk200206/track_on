@@ -7,7 +7,7 @@ import torch.nn.functional as F
 import torchvision.transforms as T
 
 
-from utils.coord_utils import indices_to_coords
+from utils.coord_utils import coords_to_indices, indices_to_coords
 from model.modules import DMSMHA_Block, MHA_Block, multiscale_tokens
 
 
@@ -46,6 +46,12 @@ class Rerank_Module(nn.Module):
         self.certainty_layer = nn.Linear(self.D, 1)
         self.score_layer = nn.Linear(self.D, 1)
 
+        self.flow_augmented = bool(getattr(args, "flow_augmented_rerank", False))
+        if self.flow_augmented:
+            self.motion_embed = nn.Sequential(nn.Linear(5, 64), nn.GELU(), nn.Linear(64, self.D))
+            nn.init.zeros_(self.motion_embed[-1].weight)
+            nn.init.zeros_(self.motion_embed[-1].bias)
+
         # Deformable inputs into buffers
         spatial_shapes = torch.tensor([(self.Hf, self.Wf), 
                                             (self.Hf // 2, self.Wf // 2), 
@@ -62,7 +68,8 @@ class Rerank_Module(nn.Module):
 
 
 
-    def forward(self, q_t, f4, f8, f16, f32, c_t, f_scales=None):
+    def forward(self, q_t, f4, f8, f16, f32, c_t, f_scales=None, *,
+                flow_proposal=None, flow_disp=None, flow_valid=None, return_indices=False):
         # :args q_t: (1, N_t, D)
         # :args f4: (1, P, D)
         # :args f8: (1, P // 4, D)
@@ -83,6 +90,12 @@ class Rerank_Module(nn.Module):
 
         # === Top-k Indices ===
         top_k_indices = torch.topk(c_t, K, dim=-1)[1]                             # (1, N_t, K)
+        use_flow = self.flow_augmented and flow_proposal is not None and flow_valid.any()
+        if use_flow:
+            flow_idx = coords_to_indices(flow_proposal[None, None], self.size, self.stride).squeeze(1)
+            already_in = (top_k_indices == flow_idx[..., None]).any(dim=-1)
+            insert = flow_valid & ~already_in
+            top_k_indices[..., -1] = torch.where(insert, flow_idx, top_k_indices[..., -1])
         p_patch_top_k = indices_to_coords(top_k_indices, self.size, self.stride)  # (1, N_t, K, 2), in [0, W] and [0, H] range
         # === === ===
 
@@ -107,13 +120,22 @@ class Rerank_Module(nn.Module):
         q_top_k = self.fusion_layer(q_top_k)                                                               # (1, N_t, K, D)
         # === === ===
 
+        if use_flow:
+            scale = flow_proposal.new_tensor([self.W, self.H])
+            relative = (p_patch_top_k - flow_proposal[None, :, None]) / scale
+            displacement = (flow_disp[None, :, None] / scale).expand_as(relative)
+            valid = flow_valid[None, :, None, None].expand(*relative.shape[:-1], 1)
+            motion_features = torch.cat((relative, displacement, valid), dim=-1)
+            q_top_k = q_top_k + self.motion_embed(motion_features) * valid
+
         # === Fusion and Prediction ===
         u_logit_top_k = self.certainty_layer(q_top_k).squeeze(-1) # (1, N_t, K)
         s_logit_top_k = self.score_layer(q_top_k).squeeze(-1)     # (1, N_t, K)
 
         q_t = self._fuse_candidates(q_t, q_top_k, s_logit_top_k)
 
-        return q_t, p_patch_top_k, u_logit_top_k, s_logit_top_k
+        result = (q_t, p_patch_top_k, u_logit_top_k, s_logit_top_k)
+        return (*result, top_k_indices) if return_indices else result
 
     def _fuse_candidates(self, q_t, q_top_k, scores, attention_bias=None):
         """Keep candidate extraction shared with optional score-guided fusion."""

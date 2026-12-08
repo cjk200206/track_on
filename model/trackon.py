@@ -17,6 +17,7 @@ from model.candidate_history import CandidateHistoryScorer
 from model.point_memory import PointMemory, RGBMemoryReader, read_memory, resize_time_embedding
 from model.feature_distillation import dense_feature_loss
 from model.event_faod_preserve_gate import FAODPreserveGateEventFusion
+from model.event_faod_preserve_phys_gate import FAODPreservePhysGateEventFusion
 from model.event_fspu_v2 import FSPUV2EventFusion
 from model.event_fspu_v3 import FSPUV3EventFusion
 from model.event_fspu_v4 import FSPUV4EventFusion
@@ -39,6 +40,7 @@ class Track_On2(nn.Module):
         # === === ===
 
         # === Size related ===
+        self.pixel_center_coords = bool(getattr(args, "pixel_center_coords", False))
         self.input_size = args.input_size
         self.stride = 4
         self.H = self.input_size[0]         # Original image size
@@ -53,6 +55,8 @@ class Track_On2(nn.Module):
         self.fpn = SimpleFPN(args)
         self.reranking_head = Rerank_Module(args, nhead)
         self.prediction_head = Prediction_Head(args, nhead)
+        self.rerank_c2_weight = (nn.Parameter(torch.zeros(1))
+                                 if getattr(args, "rerank_c2_fusion", False) else None)
 
         # Query Decoder Layers
         self.feature_attention = self._make_transformer_layer(self.decoder_layer_num, nhead)
@@ -82,6 +86,8 @@ class Track_On2(nn.Module):
 
         self.candidate_scorer = None
         self.memory_reliability = None
+        self.modality_memory_reliability = bool(getattr(args, "modality_memory_reliability", False))
+        self.history_dim = 6 if self.modality_memory_reliability else 4
         if getattr(args, "history_candidate_scoring", False):
             if self.trajectory_scorer is not None:
                 raise ValueError("history_candidate_scoring replaces the optional trajectory scorer")
@@ -89,7 +95,11 @@ class Track_On2(nn.Module):
                 self.D, self.input_size,
                 hidden_dim=int(getattr(args, "candidate_score_dim", 64)),
                 num_layers=int(getattr(args, "candidate_score_layers", 2)), num_heads=nhead)
-        if getattr(args, "memory_reliability_weighting", False) or self.candidate_scorer is not None:
+        if self.modality_memory_reliability:
+            self.memory_reliability = nn.Sequential(nn.Linear(4, 16), nn.GELU(), nn.Linear(16, nhead))
+            nn.init.zeros_(self.memory_reliability[-1].weight)
+            nn.init.zeros_(self.memory_reliability[-1].bias)
+        elif getattr(args, "memory_reliability_weighting", False) or self.candidate_scorer is not None:
             self.memory_reliability = nn.Linear(2, nhead)
             nn.init.zeros_(self.memory_reliability.weight)
             nn.init.zeros_(self.memory_reliability.bias)
@@ -106,6 +116,7 @@ class Track_On2(nn.Module):
         self.distill_weights = tuple(distill.get("scale_weights", (0.4, 0.3, 0.2, 0.1)))
         self.pred_distill_weight = float(distill.get("pred_distill_weight", 0.5))
         self.distill_chunk_size = int(distill.get("chunk_size", 8))
+        self.collect_obs_gate_logits = float(getattr(args, "lambda_clean_gate", 0.0)) > 0
 
         self.freeze_rgb_tracker = getattr(args, "freeze_rgb_tracker", False)
         if self.freeze_rgb_tracker:
@@ -124,6 +135,51 @@ class Track_On2(nn.Module):
             return self
         return super().train(mode)
 
+    def coords_to_grid_norm(self, xy, height, width):
+        centers = xy + 0.5 if self.pixel_center_coords else xy
+        return torch.stack((centers[..., 0] / width, centers[..., 1] / height), dim=-1) * 2 - 1
+
+    def input_to_model_coords(self, xy, height, width):
+        centers = xy + 0.5 if self.pixel_center_coords else xy
+        coords = torch.stack((centers[..., 0] * (self.W / width),
+                              centers[..., 1] * (self.H / height)), dim=-1)
+        return coords - 0.5 if self.pixel_center_coords else coords
+
+    def model_to_input_coords(self, xy, height, width):
+        if self.pixel_center_coords:
+            centers = xy + 0.5
+            return torch.stack((centers[..., 0] * (width / self.W),
+                                centers[..., 1] * (height / self.H)), dim=-1) - 0.5
+        # Preserve arithmetic order for existing models.
+        return torch.stack((xy[..., 0] / self.W * width, xy[..., 1] / self.H * height), dim=-1)
+
+    @torch.no_grad()
+    def _sample_step_map(self, step_map, xy):
+        with torch.autocast(device_type=xy.device.type, enabled=False):
+            grid = self.coords_to_grid_norm(xy.float(), self.H, self.W)[None, :, None]
+            return F.grid_sample(step_map.float(), grid, mode="bilinear", padding_mode="border",
+                                 align_corners=False)[0, :, :, 0].transpose(0, 1)
+
+    @torch.no_grad()
+    def _propagate_with_flow(self, prev_xy, has_prev, v8):
+        prev_xy = prev_xy.detach().float()
+        if v8 is None:
+            return prev_xy, torch.zeros_like(prev_xy), torch.zeros_like(has_prev)
+        limit = prev_xy.new_tensor([self.W - 1e-3, self.H - 1e-3])
+        seed = (prev_xy - 8.0 * self._sample_step_map(v8, prev_xy)).clamp_min(0).minimum(limit)
+        disp = -8.0 * self._sample_step_map(v8, seed)
+        proposal = (prev_xy + disp).clamp_min(0).minimum(limit)
+        valid = has_prev[:, None]
+        return torch.where(valid, proposal, prev_xy), torch.where(valid, disp, 0.0), has_prev
+
+    def _history_entry(self, position, visibility, uncertainty, size, is_rgb=True, gate4=None):
+        if not self.uses_history:
+            return None
+        if not self.modality_memory_reliability:
+            return trajectory_entry(position, visibility, uncertainty, size)
+        gate = (is_rgb if gate4 is None else self._sample_step_map(gate4, position).squeeze(-1) * is_rgb)
+        return trajectory_entry(position, visibility, uncertainty, size, is_rgb=is_rgb, obs_gate=gate)
+
     @property
     def rgb_memory_size(self):
         return self.rgb_memory_reader.size if self.rgb_memory_reader is not None else 0
@@ -132,6 +188,14 @@ class Track_On2(nn.Module):
     def pretrained_memory_prefixes(self):
         return (("memory_reliability.",) if self.memory_reliability is not None else ()) + (
             ("rgb_memory_reader.",) if self.rgb_memory_reader is not None else ())
+
+    @property
+    def stage2_new_prefixes(self):
+        return tuple(prefix for enabled, prefix in (
+            (self.reranking_head.flow_augmented, "reranking_head.motion_embed."),
+            (self.rerank_c2_weight is not None, "rerank_c2_weight"),
+            (self.modality_memory_reliability, "memory_reliability."),
+        ) if enabled)
 
     def initialize_missing_memory(self, missing):
         """Only whole new components may be absent from an older checkpoint."""
@@ -168,19 +232,35 @@ class Track_On2(nn.Module):
             return None
         if history is None:
             raise ValueError("Memory weighting requires synchronized xy/v/u history")
-        bias = self.memory_reliability(history[..., 2:].detach()).transpose(1, 2)
+        quality = history[..., 2:].detach()
+        if self.modality_memory_reliability and quality.shape[-1] == 2:
+            quality = F.pad(quality, (0, 2))
+        bias = self.memory_reliability(quality).transpose(1, 2)
         return F.pad(bias, (0, 1))  # The current query has no reliability bias.
 
     def _rgb_memory_value(self, query_init, query, features, positions, f_scales=None):
         """RGB write extension point; positions are in model-input pixels."""
         return query
 
+    def _rerank(self, q, features, correlation, f_scales=None, prev_xy=None, has_prev=None, v8=None):
+        options = {}
+        if self.reranking_head.flow_augmented and prev_xy is not None:
+            proposal, disp, valid = self._propagate_with_flow(prev_xy, has_prev, v8)
+            options = {"flow_proposal": proposal, "flow_disp": disp, "flow_valid": valid}
+        with_indices = self.rerank_c2_weight is not None
+        result = self.reranking_head(q, *features, correlation, f_scales=f_scales,
+                                     return_indices=with_indices, **options)
+        return result if with_indices else (*result, None)
+
     def _predict_position(self, q, features, patches, rerank_scores, memory, history, mask,
-                          f_scales=None):
+                          f_scales=None, top_k_indices=None):
         """Share localization between training, online and streaming inference."""
         if self.candidate_scorer is None:
             c2 = self.multiscale_correlation(q, *features, trajectory_history=history,
                                             temporal_mask=mask, stage=1)
+            if self.rerank_c2_weight is not None and top_k_indices is not None:
+                bonus = self.rerank_c2_weight * F.softmax(rerank_scores.float(), dim=-1)
+                c2 = c2.scatter_add(-1, top_k_indices, bonus.to(c2.dtype))
             patch = indices_to_coords(c2.detach().argmax(-1).unsqueeze(1),
                                      self.input_size, self.stride).squeeze(1)
             offsets, visibility, uncertainty = self.prediction_head(q, *features, patch, f_scales=f_scales)
@@ -199,14 +279,17 @@ class Track_On2(nn.Module):
                       "P_candidates": positions}
         return patch, selected_offsets, visibility, uncertainty, None, candidates
 
-    def _backbone_features(self, video, events=None, img_ifnew=None, frontend_state=None, return_spatial=False, return_aux=False):
+    def _backbone_features(self, video, events=None, img_ifnew=None, frontend_state=None,
+                           return_spatial=False, return_aux=False, return_step_aux=False):
         """Keep event arguments out of the RGB backbone's interface."""
         if isinstance(self.backbone, EventBackbone):
             return self.backbone(video, events=events, img_ifnew=img_ifnew,
-                                 frontend_state=frontend_state, return_spatial=return_spatial, return_aux=return_aux)
+                                 frontend_state=frontend_state, return_spatial=return_spatial, return_aux=return_aux,
+                                 return_step_aux=return_step_aux, collect_logits=self.collect_obs_gate_logits)
         if events is not None:
             raise ValueError("events were provided, but event_channels is not configured")
-        return self.backbone(video)
+        features = self.backbone(video)
+        return (features, {}) if return_step_aux else features
 
     def _make_transformer_layer(self, layer_num, nhead=4):
         layers = []
@@ -300,12 +383,9 @@ class Track_On2(nn.Module):
         layer_num_pred_head = self.prediction_head.layer_num
         device = video.device
 
-        # === Scaling ====
-        # scale to [0, 1] range
-        queries[..., 2] = (queries[..., 2] / H_in)
-        queries[..., 1] = (queries[..., 1] / W_in)
+        query_coords_norm = self.coords_to_grid_norm(queries[..., 1:], H_in, W_in)
 
-        video = video.view(B * T, 3, H_in, W_in) / 255.0                        # (B * T, 3, H, W), to [0, 1]
+        video = video.reshape(B * T, 3, H_in, W_in) / 255.0                        # (B * T, 3, H, W), to [0, 1]
         if (H_in, W_in) != (self.H, self.W):
             video = F.interpolate(video, size=self.input_size, mode="bilinear", align_corners=False)
         video = video.view(B, T, 3, self.H, self.W)                             # (B, T, 3, H, W)
@@ -328,17 +408,26 @@ class Track_On2(nn.Module):
             frontend_state = _state["frontend"]
         fusion = getattr(self.backbone, "event_fusion", None)
         supports_aux = isinstance(fusion, (FSPUV2EventFusion, FSPUV3EventFusion, FSPUV4EventFusion,
-                                            FAODPreserveGateEventFusion))
-        return_aux = supports_aux and self.training and torch.is_grad_enabled()
+                                            FAODPreserveGateEventFusion, FAODPreservePhysGateEventFusion))
+        needs_aux = (isinstance(fusion, (FSPUV2EventFusion, FSPUV3EventFusion, FSPUV4EventFusion))
+                     or self.collect_obs_gate_logits)
+        return_aux = supports_aux and needs_aux and self.training and torch.is_grad_enabled()
+        use_flow = self.reranking_head.flow_augmented
+        return_step_aux = use_flow or self.modality_memory_reliability
         backbone_output = self._backbone_features(
             video, events=events, img_ifnew=img_ifnew, frontend_state=frontend_state,
-            return_spatial=teacher_features is not None, return_aux=return_aux)
+            return_spatial=teacher_features is not None, return_aux=return_aux, return_step_aux=return_step_aux)
+        step_v8 = step_g4 = None
+        if return_step_aux:
+            backbone_output, step_aux = backbone_output
+            step_v8, step_g4 = step_aux.get("v8"), step_aux.get("gate4")
         if return_aux:
             backbone_output, spatial_features, predicted, flows, gate_logits = backbone_output
         elif teacher_features is not None:
             backbone_output, spatial_features = backbone_output
         f4, f8, f16, f32 = backbone_output
-        framewise_fpn = isinstance(fusion, (FSPUV3EventFusion, FSPUV4EventFusion, FAODPreserveGateEventFusion))
+        framewise_fpn = isinstance(fusion, (FSPUV3EventFusion, FSPUV4EventFusion,
+                                           FAODPreserveGateEventFusion, FAODPreservePhysGateEventFusion))
         if (teacher_features is not None or framewise_fpn) and self.backbone.with_cp and self.training and torch.is_grad_enabled():
             f_fused = checkpoint(self.fpn, f4, f8, f16, f32, use_reentrant=False)
         elif framewise_fpn and not self.training and T > 1:
@@ -354,8 +443,6 @@ class Track_On2(nn.Module):
         if _state is not None and "query_init" in _state:
             query_init = _state["query_init"].clone()
         query_times = queries[:, :, 0].long()                       # (B, N)
-        query_coords_norm = queries[..., 1:].clone()                # (B, N, 2)
-        query_coords_norm  = query_coords_norm * 2 - 1              # (B, N, 2), in range [-1, 1]
         for b in range(B):
 
             for t in range(T):
@@ -374,11 +461,18 @@ class Track_On2(nn.Module):
                 query_init[b, idxs] = centers                                                                      # (N_t, D)
             # === === ===
 
-        memories = [PointMemory.empty(query_init, N, M, D, self.uses_history) for _ in range(B)]
-        rgb_memories = ([PointMemory.empty(query_init, N, self.rgb_memory_size, D, self.uses_history)
+        memories = [PointMemory.empty(query_init, N, M, D, self.uses_history, self.history_dim) for _ in range(B)]
+        rgb_memories = ([PointMemory.empty(query_init, N, self.rgb_memory_size, D, self.uses_history, self.history_dim)
                          for _ in range(B)] if self.rgb_memory_reader is not None else None)
         if _state is not None and "memories" in _state:
             memories, rgb_memories = _state["memories"], _state["rgb_memories"]
+        if use_flow:
+            query_xy_model = self.input_to_model_coords(queries[..., 1:].detach().float(), H_in, W_in)
+            if _state is not None and "prev_xy" in _state:
+                prev_xy, has_prev = _state["prev_xy"], _state["has_prev"]
+            else:
+                prev_xy = query_xy_model.clone()
+                has_prev = torch.zeros_like(query_times, dtype=torch.bool)
 
         # === Output initialization ===
         C1 = torch.zeros(B, T, N, self.P, device=device)                        # (B, T, N, P)
@@ -431,12 +525,20 @@ class Track_On2(nn.Module):
                                                  trajectory_history=history_t, temporal_mask=memory_mask_t, stage=0)
 
                 f_scales = multiscale_tokens((f4_t, f8_t, f16_t, f32_t))
-                q_t, p_patch_top_k, u_logit_top_k, s_logit_top_k = self.reranking_head(
-                    q_t, f4_t, f8_t, f16_t, f32_t, c1, f_scales=f_scales)
+                features = (f4_t, f8_t, f16_t, f32_t)
+                motion = {}
+                if use_flow:
+                    born = query_times[b] == t
+                    prev_xy[b, born] = query_xy_model[b, born]
+                    has_prev[b, born] = False
+                    motion = {"prev_xy": prev_xy[b, available_queries], "has_prev": has_prev[b, available_queries],
+                              "v8": None if step_v8 is None else step_v8[b:b + 1, t]}
+                q_t, p_patch_top_k, u_logit_top_k, s_logit_top_k, top_k_indices = self._rerank(
+                    q_t, features, c1, f_scales=f_scales, **motion)
                 q_t = self.projection2(q_t)                                                             # (1, N_t, D)
                 p_patch, o, v_logit, u_logit, c2, candidates = self._predict_position(
                     q_t, (f4_t, f8_t, f16_t, f32_t), p_patch_top_k, s_logit_top_k,
-                    bank.values, history_t, memory_mask_t, f_scales=f_scales)
+                    bank.values, history_t, memory_mask_t, f_scales=f_scales, top_k_indices=top_k_indices)
                 # === === ===
 
                 C1[b, t, available_queries] = c1.squeeze(0).float()         # (1, N_t, P) 
@@ -455,20 +557,23 @@ class Track_On2(nn.Module):
                 S_logit_top_k[b, t, available_queries] = s_logit_top_k.squeeze(0).float()      # (N, K)
                 P_patch_top_k[b, t, available_queries] = p_patch_top_k.squeeze(0).float()      # (N, K, 2)
 
-                entry = (trajectory_entry(p_patch[0] + o[-1], v_logit, u_logit, self.input_size)
-                         if self.uses_history else None)
+                p_model = p_patch[0] + o[-1]
+                if use_flow:
+                    prev_xy[b, available_queries] = p_model.detach()
+                    has_prev[b, available_queries] = True
+                gate4 = None if step_g4 is None else step_g4[b:b + 1, t]
+                entry = self._history_entry(p_model, v_logit, u_logit, self.input_size,
+                                            rgb_arrivals[b, t], gate4)
                 memories[b] = memories[b].append(q_t[0], entry, available_queries)
                 if rgb_memories is not None and (self.rgb_write_mode == "every_step" or rgb_arrivals[b, t]):
                     value = self._rgb_memory_value(
                         query_init[b, available_queries], q_t[0],
-                        (f4_t, f8_t, f16_t, f32_t), p_patch[0] + o[-1], f_scales=f_scales)
+                        features, p_model, f_scales=f_scales)
                     rgb_memories[b] = rgb_memories[b].append(value, entry, available_queries)
 
             
         # P = indices_to_coords(torch.argmax(C1.detach(), dim=-1), self.input_size, self.stride)   # (B, T, N, 2), in range [H, W]
-        P = P_patch + O[:, :, -1]
-        P[..., 0] = (P[..., 0] / self.W) * W_in
-        P[..., 1] = (P[..., 1] / self.H) * H_in
+        P = self.model_to_input_coords(P_patch + O[:, :, -1], H_in, W_in)
 
         # === Output ===
         # disctionary
@@ -493,7 +598,7 @@ class Track_On2(nn.Module):
         if return_aux:
             if flows is not None:
                 out["flow_predictions"] = flows
-            if gate_logits is not None:
+            if gate_logits is not None and self.collect_obs_gate_logits:
                 out["obs_gate_logits"] = gate_logits
             if getattr(fusion, "collect_flow_tv", False):
                 vel = flows[2]
@@ -504,6 +609,8 @@ class Track_On2(nn.Module):
             fusion.flow_tv_loss = None
         if _state is not None:
             _state.update(query_init=query_init, memories=memories, rgb_memories=rgb_memories)
+            if use_flow:
+                _state.update(prev_xy=prev_xy, has_prev=has_prev)
 
         return out
     
@@ -517,12 +624,9 @@ class Track_On2(nn.Module):
         K = self.K
         device = video.device
 
-        # === Scaling ====
-        # scale to [0, 1] range
-        queries[..., 2] = (queries[..., 2] / H_in)
-        queries[..., 1] = (queries[..., 1] / W_in)
+        query_coords_norm = self.coords_to_grid_norm(queries[..., 1:], H_in, W_in)
 
-        video = video.view(B * T, 3, H_in, W_in) / 255.0                        # (B * T, 3, H, W), to [0, 1]
+        video = video.reshape(B * T, 3, H_in, W_in) / 255.0                        # (B * T, 3, H, W), to [0, 1]
         video = F.interpolate(video, size=self.input_size, mode="bilinear", align_corners=False)
         video = video.view(B, T, 3, self.H, self.W)                             # (B, T, 3, H, W)
         # === === ===
@@ -530,11 +634,9 @@ class Track_On2(nn.Module):
         # === Sample query features from f_fused ===
         query_init = torch.zeros(B, N, D, device=device)            # empty tensor of shape B, N, D
         query_times = queries[:, :, 0].long()                       # (B, N)
-        query_coords_norm = queries[..., 1:].clone()                # (B, N, 2)
-        query_coords_norm  = query_coords_norm * 2 - 1              # (B, N, 2), in range [-1, 1]
 
-        memories = [PointMemory.empty(query_init, N, M, D, self.uses_history) for _ in range(B)]
-        rgb_memories = ([PointMemory.empty(query_init, N, self.rgb_memory_size, D, self.uses_history)
+        memories = [PointMemory.empty(query_init, N, M, D, self.uses_history, self.history_dim) for _ in range(B)]
+        rgb_memories = ([PointMemory.empty(query_init, N, self.rgb_memory_size, D, self.uses_history, self.history_dim)
                          for _ in range(B)] if self.rgb_memory_reader is not None else None)
 
         # === Output initialization ===
@@ -590,20 +692,20 @@ class Track_On2(nn.Module):
                 # === Re-ranking ===
                 c1 = self.multiscale_correlation(q_t, f4_t, f8_t, f16_t, f32_t,
                                                  trajectory_history=history_t, temporal_mask=memory_mask_t, stage=0)
-                q_t, p_patch_top_k, _, s_logit_top_k = self.reranking_head(q_t, f4_t, f8_t, f16_t, f32_t, c1)
+                q_t, p_patch_top_k, _, s_logit_top_k, top_k_indices = self._rerank(
+                    q_t, (f4_t, f8_t, f16_t, f32_t), c1)
                 q_t = self.projection2(q_t)                                                            # (1, N_t, D)
 
                 p_patch, o, v_logit, u_logit, _, _ = self._predict_position(
                     q_t, (f4_t, f8_t, f16_t, f32_t), p_patch_top_k, s_logit_top_k,
-                    bank.values, history_t, memory_mask_t)
+                    bank.values, history_t, memory_mask_t, top_k_indices=top_k_indices)
                 # === === ===
 
                 P[b, t, available_queries] = p_patch[0] + o[-1]                   # (1, N_t, 2)
                 V_logit[b, t, available_queries] = v_logit.float()                # (N)
                 U_logit[b, t, available_queries] = u_logit.float()                # (N)
 
-                entry = (trajectory_entry(p_patch[0] + o[-1], v_logit, u_logit, self.input_size)
-                         if self.uses_history else None)
+                entry = self._history_entry(p_patch[0] + o[-1], v_logit, u_logit, self.input_size)
                 memories[b] = memories[b].append(q_t[0], entry, available_queries)
                 if rgb_memories is not None:
                     value = self._rgb_memory_value(
@@ -612,8 +714,7 @@ class Track_On2(nn.Module):
                     rgb_memories[b] = rgb_memories[b].append(value, entry, available_queries)
 
         # === Output ===
-        P[..., 0] = (P[..., 0] / self.W) * W_in
-        P[..., 1] = (P[..., 1] / self.H) * H_in
+        P = self.model_to_input_coords(P, H_in, W_in)
         out = {"P": P, "V_logit": V_logit, "U_logit": U_logit}
 
         return out
@@ -663,7 +764,8 @@ class Track_On2(nn.Module):
 
     @torch.no_grad()
     def track_frame(self, q_init, temporal_mask, point_memory, frame_features, H_in, W_in,
-                    trajectory_history=None, return_uncertainty=False, rgb_memory=None):
+                    trajectory_history=None, return_uncertainty=False, rgb_memory=None, *,
+                    prev_xy=None, has_prev=None, v8=None, return_model_coords=False):
         """
         Track queries through one frame using pre-extracted features.
         
@@ -689,22 +791,18 @@ class Track_On2(nn.Module):
         # === Re-ranking ===
         c1 = self.multiscale_correlation(q_t, f4_t, f8_t, f16_t, f32_t,
                                          trajectory_history=history_t, temporal_mask=memory_mask_t, stage=0)
-        q_t, p_patch_top_k, _, s_logit_top_k = self.reranking_head(q_t, f4_t, f8_t, f16_t, f32_t, c1)
+        q_t, p_patch_top_k, _, s_logit_top_k, top_k_indices = self._rerank(
+            q_t, (f4_t, f8_t, f16_t, f32_t), c1, prev_xy=prev_xy, has_prev=has_prev, v8=v8)
         q_t = self.projection2(q_t)                                                            # (1, N, D)
 
         p_patch, o, v_logit, u_logit, _, _ = self._predict_position(
             q_t, (f4_t, f8_t, f16_t, f32_t), p_patch_top_k, s_logit_top_k,
-            point_memory, history_t, memory_mask_t)
+            point_memory, history_t, memory_mask_t, top_k_indices=top_k_indices)
         # === === ===
 
         # === Final predictions (point_mechanism='a') ===
-        p = p_patch[0] + o[-1]                   # (N, 2)
-        
-        # Scale back to original image coordinates
-        p[..., 0] = (p[..., 0] / self.W) * W_in
-        p[..., 1] = (p[..., 1] / self.H) * H_in
-        # === === ===
-
+        p_model = p_patch[0] + o[-1]
+        result = (self.model_to_input_coords(p_model, H_in, W_in), v_logit, q_t.squeeze(0))
         if return_uncertainty:
-            return p, v_logit, q_t.squeeze(0), u_logit
-        return p, v_logit, q_t.squeeze(0)  # (N, 2), (N), (N, D)
+            result = (*result, u_logit)
+        return (*result, p_model) if return_model_coords else result

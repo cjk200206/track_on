@@ -32,9 +32,19 @@ class Prediction_Head(nn.Module):
             self.offset_transformer.append(decoder_layer)
         self.offset_transformer = nn.ModuleList(self.offset_transformer)
 
-        self.offset_layer = nn.Sequential(nn.LayerNorm(self.D),
-                                            nn.Linear(self.D, 2), 
-                                            nn.Tanh())
+        self.iterative = bool(getattr(args, "iterative_prediction_head", False))
+        self.pixel_center_coords = bool(getattr(args, "pixel_center_coords", False))
+        if self.iterative:
+            self.offset_layers = nn.ModuleList(
+                nn.Sequential(nn.LayerNorm(self.D), nn.Linear(self.D, 2), nn.Tanh())
+                for _ in range(self.layer_num)
+            )
+            self.layer_radii = tuple(self.stride / 2.0 ** i for i in range(self.layer_num))
+            for layer in self.offset_layers[1:]:
+                nn.init.zeros_(layer[1].weight)
+                nn.init.zeros_(layer[1].bias)
+        else:
+            self.offset_layer = nn.Sequential(nn.LayerNorm(self.D), nn.Linear(self.D, 2), nn.Tanh())
         # === === ===
 
         # === Visibility Transformer ===
@@ -79,25 +89,40 @@ class Prediction_Head(nn.Module):
         target_coordinates = target_coordinates.reshape(1, -1, 2)
 
         # Scale the target coordinates to [0, 1] range    
-        target_coordinates = target_coordinates / torch.tensor([self.size[1], self.size[0]], device=device)  # (1, N, 2)
-        target_coordinates = torch.clamp(target_coordinates, 0, 1)
-        reference_points = target_coordinates.unsqueeze(2).expand(-1, -1, 4, -1)                            # (1, N, 4, 2)
+        scale_wh = torch.tensor([self.size[1], self.size[0]], device=device)
+        if self.iterative:
+            base_coords = target_coordinates.float()
+            current_coords = base_coords
+            cumulative = torch.zeros_like(base_coords)
+        else:
+            normalized = (target_coordinates / scale_wh).clamp(0, 1)
+            reference_points = normalized.unsqueeze(2).expand(-1, -1, self.num_level, -1)
 
         if f_scales is None:
             f_scales = multiscale_tokens((h4, h8, h16, h32))
 
         q_t_offset = q_t.clone()                           # (1, N, D)
 
-        o_t = torch.zeros((layer_num, *target_shape, 2), device=device)
+        o_t = torch.zeros((layer_num, *target_shape, 2), device=device,
+                          dtype=torch.float32 if self.iterative else None)
 
         for i in range(self.layer_num):
+            if self.iterative:
+                centers = current_coords.detach() + 0.5 if self.pixel_center_coords else current_coords.detach()
+                normalized = (centers / scale_wh).clamp(0, 1)
+                reference_points = normalized.unsqueeze(2).expand(-1, -1, self.num_level, -1)
             q_t_offset = self.offset_transformer[i](q=q_t_offset, k=f_scales, v=f_scales, 
                                                     reference_points=reference_points, 
                                                     spatial_shapes=self.spatial_shapes, 
                                                     start_levels=self.start_levels)
 
-            o_t_i = self.offset_layer(q_t_offset).squeeze(0) * self.stride      # (N, 2), in (-stride, stride), in pixel space
-            o_t[i] = o_t_i.reshape(*target_shape, 2)
+            if self.iterative:
+                cumulative = cumulative + self.offset_layers[i](q_t_offset).float() * self.layer_radii[i]
+                current_coords = base_coords + cumulative
+                offset = cumulative
+            else:
+                offset = self.offset_layer(q_t_offset) * self.stride
+            o_t[i] = offset.reshape(*target_shape, 2)
 
         v_logit = self.vis_layer(q_t_init).squeeze(-1).squeeze(0)   # (N), visibility logits
         u_logit = self.unc_layer(q_t_init).squeeze(-1).squeeze(0)   # (N), uncertainty logits

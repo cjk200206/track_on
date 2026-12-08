@@ -14,6 +14,7 @@ class Loss_Function(nn.Module):
 
         self.size = args.input_size
         self.stride = 4
+        self.offset_clamp_max = float(getattr(args, "offset_clamp_max", 2 * self.stride))
         self.epsilon_smoothing = 0.0
         self.lambda_patch_cls = args.lambda_patch_cls
         self.temperature = 0.05
@@ -216,7 +217,7 @@ class Loss_Function(nn.Module):
         L_offset = F.l1_loss(O_t, gt_offset, reduction="none")   # (B, T, N, 2)
         L_offset = L_offset.sum(dim=-1).view(-1)                          # (B * T * N)
         L_offset = L_offset * mask_point                                  # (B * T * N)
-        L_offset = torch.clamp(L_offset, min=0, max=2 * self.stride)
+        L_offset = torch.clamp(L_offset, min=0, max=self.offset_clamp_max)
         L_offset = L_offset.sum() / mask_point.sum().clamp_min(1)
 
         return L_offset

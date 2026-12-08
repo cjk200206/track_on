@@ -28,6 +28,16 @@ class RGBDegradation:
     def __init__(self, config, arrivals, transforms, rng):
         self.rng = rng
         self.align_teacher_color = config.get("align_teacher_color", False)
+        self.overexp_local_prob = float(config.get("overexp_local_prob", 0.5))
+        if not 0 <= self.overexp_local_prob <= 1:
+            raise ValueError("overexp_local_prob must be between 0 and 1")
+        weights = config.get("kind_weights")
+        if weights is not None:
+            weights = np.asarray(weights, dtype=np.float64)
+            if weights.shape != (3,) or not np.isfinite(weights).all() or (weights < 0).any() or not weights.any():
+                raise ValueError("kind_weights must contain three finite nonnegative weights with a positive sum")
+            weights = weights / weights.max()
+            weights /= weights.sum()
         self.transforms = [(fn, args) for fn, args in transforms if fn in _COLOR_TRANSFORMS]
         self.hard = {}
         steps = np.flatnonzero(arrivals)[1:]
@@ -38,7 +48,7 @@ class RGBDegradation:
                 start = int(rng.choice(len(steps)))
                 selected.update(range(start, min(start + int(rng.choice((1, 2, 3))), len(steps))))
             for index in sorted(selected)[:count]:
-                self.hard[int(steps[index])] = int(rng.choice(3))
+                self.hard[int(steps[index])] = int(rng.choice(3) if weights is None else rng.choice(3, p=weights))
 
     def is_hard_degraded(self, step: int) -> bool:
         return bool(step != 0 and int(step) in self.hard)
@@ -66,7 +76,7 @@ class RGBDegradation:
         image = self._color(image)
         if kind == 1:
             exposed = np.clip(image * rng.uniform(2.5, 5.0) + rng.uniform(30, 80), 0, 255)
-            if rng.random() < 0.5:
+            if rng.random() < self.overexp_local_prob:
                 height, width = image.shape[:2]
                 mask = np.zeros((height, width), dtype=np.float32)
                 for _ in range(int(rng.choice((1, 2)))):

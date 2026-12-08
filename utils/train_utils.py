@@ -110,6 +110,42 @@ def get_dataloaders(args, train_set="kubric"):
 
 def get_scheduler(args, optimizer, train_loader, constant=False, warmup=False):
     updates_per_epoch = math.ceil(len(train_loader) / int(getattr(args, "grad_accum_steps", 1)))
+    gate_warmup_steps = int(getattr(args, "gate_warmup_steps", 0))
+    stage2_warmup_steps = int(getattr(args, "stage2_warmup_steps", 0))
+    freeze_steps = stage2_warmup_steps or gate_warmup_steps
+    if freeze_steps > 0:
+        total = updates_per_epoch * args.epoch_num
+        ratio = float(getattr(args, "warmup_ratio", 0.01))
+        start = float(getattr(args, "warmup_start_factor", 1e-5))
+        if not 0 < ratio < 1 or not 0 < start <= 1 or total - freeze_steps < 2:
+            raise ValueError("Gate warmup requires valid LR warmup factors and at least two joint updates")
+        names = {group.get("name") for group in optimizer.param_groups}
+        new_group = "stage2_new" if stage2_warmup_steps else "new_frontend"
+        allowed = ({new_group, "existing", "event_encoder"} if stage2_warmup_steps
+                   else {new_group, "existing"})
+        if new_group not in names or not names <= allowed or (not stage2_warmup_steps and names != allowed):
+            raise ValueError(f"Warmup requires {new_group} and compatible optimizer groups")
+
+        def lr_factor(offset):
+            length = total - offset
+            ramp = max(1, int(length * ratio))
+
+            def factor(step):
+                elapsed = step - offset
+                if elapsed < 0:
+                    return 0.0
+                if elapsed < ramp:
+                    return start + (1 - start) * elapsed / ramp
+                progress = min(1.0, (elapsed - ramp) / (length - ramp))
+                return 0.5 * (1 + math.cos(math.pi * progress))
+
+            return factor
+
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, [
+            lr_factor(0 if group["name"] == new_group else freeze_steps)
+            for group in optimizer.param_groups
+        ])
+
     if constant:
         scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0, total_iters=args.epoch_num)
 
@@ -200,6 +236,7 @@ def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefix
     from model.event_faod_stride4 import FAODStride4EventFusion
     from model.event_faod_preserve import FAODPreserveEventFusion
     from model.event_faod_preserve_gate import FAODPreserveGateEventFusion
+    from model.event_faod_preserve_phys_gate import FAODPreservePhysGateEventFusion
 
     raw = torch.load(checkpoint_path, map_location="cpu")
     state_dict = _strip_module_prefix(_extract_state_dict(raw))
@@ -213,11 +250,27 @@ def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefix
     frontend = getattr(getattr(model, "backbone", None), "event_fusion", None)
     prefix = "backbone.event_fusion."
     strict_fspu_v3 = False
+    stage2_prefixes = tuple(getattr(model, "stage2_new_prefixes", ()))
     if isinstance(frontend, FSPUV4EventFusion):
         extra_allowed_missing_prefixes = tuple(p for p in extra_allowed_missing_prefixes
                                                if not (p.startswith(prefix) or prefix.startswith(p)))
         if not any(key.startswith(prefix) for key in state_dict):
             extra_allowed_missing_prefixes += (prefix,)
+        if frontend.obs_gate_type == "innovation":
+            gate_prefix = prefix + "obs_gate."
+            source_gate = {key for key in state_dict if key.startswith(gate_prefix)}
+            expected = model.state_dict()
+            semantic_gate = {gate_prefix + suffix for suffix in (
+                "0.0.weight", "0.0.bias", "0.1.weight", "0.1.bias",
+                "1.0.weight", "1.0.bias", "1.1.weight", "1.1.bias", "2.weight", "2.bias",
+            )}
+            if source_gate == semantic_gate:
+                for key in source_gate:
+                    del state_dict[key]
+                stage2_prefixes += (gate_prefix,)
+            elif source_gate and any(key not in expected or state_dict[key].shape != expected[key].shape
+                                     for key in source_gate):
+                raise RuntimeError(f"Incompatible FSPU-v4 observation gate: {sorted(source_gate)}")
     if isinstance(frontend, FSPUV3EventFusion):
         config = raw.get("config", {}) if isinstance(raw, dict) else {}
         source_fusion = config.get("event_fusion_type") if isinstance(config, dict) else None
@@ -251,7 +304,9 @@ def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefix
             extra_allowed_missing_prefixes += (prefix,)
     if isinstance(frontend, (FSPUEventFusion, FSPUV2EventFusion)):
         extra_allowed_missing_prefixes += (prefix,)
-    if isinstance(frontend, FAODPreserveGateEventFusion):
+    obs_gate_fusion = isinstance(frontend, (FAODPreserveGateEventFusion, FAODPreservePhysGateEventFusion))
+    strict_phys_gate = isinstance(frontend, FAODPreservePhysGateEventFusion)
+    if obs_gate_fusion:
         gate_prefix = prefix + "obs_gate."
         expected_gate = any(key.startswith(gate_prefix) for key in state_dict)
         extra_allowed_missing_prefixes = tuple(p for p in extra_allowed_missing_prefixes
@@ -262,7 +317,7 @@ def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefix
         extra_allowed_missing_prefixes += tuple(prefix + name for name in (
             "rgb8_proj.", "rgb8_gate.", "rgb4_proj.", "rgb4_gate.", "lstm.arrival_gates.",
         ))
-    if (isinstance(frontend, FAODEventFusion) and not isinstance(frontend, FAODPreserveGateEventFusion)
+    if (isinstance(frontend, FAODEventFusion) and not obs_gate_fusion
             and any(key.startswith(prefix + "layers.") for key in state_dict)):
         # Transfer the FE encoders and tracker; the new FAOD fusion starts fresh.
         state_dict = OrderedDict((key, value) for key, value in state_dict.items()
@@ -273,6 +328,15 @@ def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefix
     if isinstance(frontend, FAODStride4EventFusion):
         state_dict = frontend.adapt_pretrained_weights(state_dict, prefix)
 
+    prediction_head = getattr(model, "prediction_head", None)
+    if getattr(prediction_head, "iterative", False):
+        shared, iterative = "prediction_head.offset_layer.", "prediction_head.offset_layers."
+        legacy_offsets = [key for key in state_dict if key.startswith(shared)]
+        if legacy_offsets and not any(key.startswith(iterative) for key in state_dict):
+            for key in legacy_offsets:
+                state_dict[iterative + "0." + key[len(shared):]] = state_dict.pop(key)
+            stage2_prefixes += tuple(f"{iterative}{i}." for i in range(1, prediction_head.layer_num))
+
     # Try load with strict=False, then validate missing keys
     load_result = model.load_state_dict(state_dict, strict=False)
     missing = list(load_result.missing_keys)
@@ -281,8 +345,10 @@ def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefix
     if unexpected:
         raise RuntimeError(f"Unexpected keys in checkpoint (not present in model): {unexpected}")
 
-    allowed_missing_prefixes = tuple(extra_allowed_missing_prefixes)
-    if not strict_fspu_v3:
+    allowed_missing_prefixes = (*extra_allowed_missing_prefixes, *stage2_prefixes)
+    if strict_phys_gate:
+        allowed_missing_prefixes = tuple(p for p in allowed_missing_prefixes if p == prefix + "obs_gate.")
+    elif not strict_fspu_v3:
         allowed_missing_prefixes = (ALLOWED_MISSING_PREFIXES + allowed_missing_prefixes
                                     + tuple(getattr(model, "pretrained_memory_prefixes", ())))
     disallowed_missing = [
@@ -296,6 +362,14 @@ def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefix
             f"Disallowed missing keys:\n  {disallowed_missing}\n"
             f"(Allowed missing prefixes: {allowed_missing_prefixes})")
 
+    if stage2_prefixes:
+        model_keys = model.state_dict().keys()
+        for prefix in stage2_prefixes:
+            expected = {key for key in model_keys
+                        if key == prefix or (prefix.endswith(".") and key.startswith(prefix))}
+            absent = expected.intersection(missing)
+            if absent and absent != expected:
+                raise RuntimeError(f"Incomplete Stage 2 component in checkpoint: {prefix}")
     if hasattr(model, "initialize_missing_memory"):
         model.initialize_missing_memory(missing)
     print(f"Loaded model weights from {checkpoint_path}")

@@ -21,6 +21,8 @@ class FSPUV4State:
     has_event: torch.Tensor | None = None
     prev_e16: torch.Tensor | None = None
     prev_step_has_event: torch.Tensor | None = None
+    last_v8: torch.Tensor | None = None
+    last_gate4: torch.Tensor | None = None
 
 
 class SpatialConvGRU(nn.Module):
@@ -35,14 +37,49 @@ class SpatialConvGRU(nn.Module):
         return (1 - update) * hidden + update * candidate
 
 
+class InnovationObsGate(nn.Module):
+    def __init__(self, gate_bias=3.5):
+        super().__init__()
+        self.contrast_stem = nn.Sequential(
+            nn.Conv2d(3, 16, 3, stride=2, padding=1), nn.GroupNorm(4, 16), nn.GELU(),
+            nn.Conv2d(16, 16, 3, stride=2, padding=1), nn.GroupNorm(4, 16), nn.GELU(),
+        )
+        self.head = nn.Sequential(
+            nn.Conv2d(20, 32, 1), nn.GroupNorm(8, 32), nn.GELU(),
+            nn.Conv2d(32, 32, 3, padding=1), nn.GroupNorm(8, 32), nn.GELU(),
+            nn.Conv2d(32, 1, 1),
+        )
+        nn.init.zeros_(self.head[-1].weight)
+        nn.init.constant_(self.head[-1].bias, gate_bias)
+
+    def forward(self, rgb_image, rgb4, pred4, e4):
+        with torch.autocast(device_type=e4.device.type, enabled=False):
+            image = rgb_image.detach().float().clamp(0.0, 1.0)
+            local_mean = F.avg_pool2d(image, 5, stride=1, padding=2, count_include_pad=False)
+            contrast = self.contrast_stem(image - local_mean)
+            if contrast.shape[-2:] != e4.shape[-2:]:
+                contrast = F.adaptive_avg_pool2d(contrast, e4.shape[-2:])
+            rgb, pred = rgb4.detach().float(), pred4.detach().float()
+            rgb_norm = rgb.norm(dim=1, keepdim=True).clamp_min(1e-4)
+            pred_norm = pred.norm(dim=1, keepdim=True).clamp_min(1e-4)
+            cosine = ((rgb * pred).sum(dim=1, keepdim=True) / (rgb_norm * pred_norm)).clamp(-1, 1)
+            norm_ratio = (rgb_norm / pred_norm).log().clamp(-4, 4)
+            event = e4.detach().float().norm(dim=1, keepdim=True).log1p()
+            event_mean = F.avg_pool2d(event, 3, stride=1, padding=1)
+            return self.head(torch.cat((contrast, cosine, norm_ratio, event, event_mean), dim=1))
+
+
 class FSPUV4EventFusion(nn.Module):
     def __init__(self, event_channels, dim, pretrained_path=None, motion_dim=64, hidden_dim=128,
                  gate_bias=3.5, with_cp=False, corr_radius=4, align_groups=8, align_prev_offsets=3,
                  align_max_offset=6.0, align_center_bias=3.5, static_mix_init_bias=-2.0,
-                 detach_prev_sample=False):
+                 detach_prev_sample=False, obs_gate_type="semantic"):
         super().__init__()
         if align_groups < 1 or dim % align_groups or align_prev_offsets < 1:
             raise ValueError("Expected positive groups dividing the feature dimension and at least one offset")
+        if obs_gate_type not in {"semantic", "innovation"}:
+            raise ValueError("obs_gate_type must be semantic or innovation")
+        self.obs_gate_type = obs_gate_type
         self.event_channels = event_channels
         self.with_cp = with_cp
         self.collect_flow_tv = False
@@ -73,14 +110,19 @@ class FSPUV4EventFusion(nn.Module):
         self.fuse4_in = conv_block(dim + 128 + c_e, 64)
         self.fuse4_res = conv_block(64, 64, 3)
         self.fuse4_out = nn.Conv2d(64, dim, 1)
-        self.obs_gate = nn.Sequential(conv_block(2 * dim + c_e, 64), conv_block(64, 64, 3), nn.Conv2d(64, 1, 1))
+        if obs_gate_type == "innovation":
+            self.obs_gate = InnovationObsGate(gate_bias)
+        else:
+            self.obs_gate = nn.Sequential(
+                conv_block(2 * dim + c_e, 64), conv_block(64, 64, 3), nn.Conv2d(64, 1, 1))
+            nn.init.zeros_(self.obs_gate[-1].weight)
+            nn.init.constant_(self.obs_gate[-1].bias, gate_bias)
         for layer in (self.flow16_head, self.flow8_head, self.prev_offset_head, self.prev_weight_head,
-                      self.static_mix_head, self.fuse8_out, self.fuse4_out, self.obs_gate[-1]):
+                      self.static_mix_head, self.fuse8_out, self.fuse4_out):
             nn.init.zeros_(layer.weight)
             nn.init.zeros_(layer.bias)
         nn.init.constant_(self.prev_weight_head.bias[::align_prev_offsets + 1], align_center_bias)
         nn.init.constant_(self.static_mix_head.bias, static_mix_init_bias)
-        nn.init.constant_(self.obs_gate[-1].bias, gate_bias)
 
     def encode_events(self, events):
         if not self.training and len(events) > 1:
@@ -89,12 +131,16 @@ class FSPUV4EventFusion(nn.Module):
             scales = self.encoder(events)
         return (*scales, events.ne(0).flatten(1).any(dim=1))
 
-    def _update_with_logits(self, predicted, rgb, event, arrival, collect_logits):
+    def _update_with_logits(self, predicted, rgb, event, arrival, collect_logits, rgb_image):
         indices = arrival.nonzero().flatten()
         gate = event.new_zeros(event.shape[0], 1, *event.shape[-2:])
         logits = gate if collect_logits else None
         if indices.numel():
-            raw_logits = self.obs_gate(torch.cat((rgb[0][indices], predicted[0][indices], event[indices]), dim=1))
+            observation, prior, event_step = rgb[0][indices], predicted[0][indices], event[indices]
+            if self.obs_gate_type == "innovation":
+                raw_logits = self.obs_gate(rgb_image[indices], observation, prior, event_step)
+            else:
+                raw_logits = self.obs_gate(torch.cat((observation, prior, event_step), dim=1))
             gate = gate.index_copy(0, indices, raw_logits.sigmoid())
             if collect_logits:
                 logits = logits.index_copy(0, indices, raw_logits)
@@ -102,7 +148,7 @@ class FSPUV4EventFusion(nn.Module):
         for prior, observation in zip(predicted, rgb):
             weight = F.adaptive_avg_pool2d(gate, prior.shape[-2:])
             outputs.append((1 - weight) * prior + weight * observation)
-        return tuple(outputs), logits
+        return tuple(outputs), logits, gate.detach()
 
     def _align_dual(self, anchor, prev, phi, velocity, offsets, alpha, beta, mask):
         batch, dim, height, width = prev.shape
@@ -128,7 +174,7 @@ class FSPUV4EventFusion(nn.Module):
         return offset.reshape(batch, groups, offsets, 2, height, width), weights.softmax(dim=2), beta
 
     def _advance(self, rgb, event, anchor, prev_vis, flow8, hidden8, prev_e16, corr_valid, active, arrival,
-                 collect_logits):
+                 collect_logits, rgb_image):
         with torch.autocast(device_type=flow8.device.type, enabled=False):
             e4, e8, e16 = event
             mask = active[:, None, None, None]
@@ -167,13 +213,16 @@ class FSPUV4EventFusion(nn.Module):
             low_res = (torch.where(mask, warp_features(value, resize_warp(phi8, value.shape[-2:])), value)
                        for value in anchor[2:])
             predicted = (pred4, pred8, *low_res)
-            outputs, logits = self._update_with_logits(predicted, rgb, e4, arrival, collect_logits)
-        return outputs, predicted, h8, (v16, v8, phi8), logits
+            outputs, logits, gate = self._update_with_logits(predicted, rgb, e4, arrival, collect_logits, rgb_image)
+        return outputs, predicted, h8, (v16, v8, phi8), logits, gate
 
-    def step(self, rgb_features, event_features, img_ifnew, state, return_aux=False):
+    def step(self, rgb_features, event_features, img_ifnew, state, return_aux=False,
+             rgb_image=None, collect_logits=None):
+        if self.obs_gate_type == "innovation" and rgb_image is None:
+            raise ValueError("InnovationObsGate requires the RGB image")
         rgb = tuple(value.float() for value in rgb_features)
         e4, e8, e16, step_has_event = event_features
-        collect_logits = return_aux and self.training
+        collect_logits = return_aux and self.training and collect_logits is not False
         arrival = img_ifnew[:, None, None, None]
         if state.anchor is None:
             outputs = predicted = rgb
@@ -181,18 +230,22 @@ class FSPUV4EventFusion(nn.Module):
             active = torch.zeros_like(step_has_event)
             v8 = torch.zeros_like(e8[:, :2])
             flows = (torch.zeros_like(e16[:, :2]), v8, v8)
+            gate = e4.new_ones(e4.shape[0], 1, *e4.shape[-2:])
             logits = e4.new_zeros(e4.shape[0], 1, *e4.shape[-2:]) if collect_logits else None
             state.anchor = rgb
             e16, step_has_event = torch.zeros_like(e16), active
         else:
             active = state.has_event | step_has_event
             inputs = (rgb, (e4, e8, e16), state.anchor, state.prev_vis, state.flow8, state.hidden8,
-                      state.prev_e16, state.prev_step_has_event & step_has_event, active, img_ifnew, collect_logits)
+                      state.prev_e16, state.prev_step_has_event & step_has_event, active, img_ifnew,
+                      collect_logits, rgb_image)
             if self.with_cp and self.training and torch.is_grad_enabled():
-                outputs, predicted, h8, flows, logits = checkpoint(self._advance, *inputs, use_reentrant=False)
+                outputs, predicted, h8, flows, logits, gate = checkpoint(self._advance, *inputs, use_reentrant=False)
             else:
-                outputs, predicted, h8, flows, logits = self._advance(*inputs)
+                outputs, predicted, h8, flows, logits, gate = self._advance(*inputs)
             state.anchor = tuple(torch.where(arrival, value, old) for value, old in zip(outputs, state.anchor))
+        state.last_v8 = flows[1].detach().float()
+        state.last_gate4 = gate.detach().float()
         state.prev_vis, state.hidden8, state.has_event = outputs[:3], h8, active
         state.flow8 = torch.where(arrival, 0.0, flows[-1])
         state.prev_e16, state.prev_step_has_event = e16, step_has_event

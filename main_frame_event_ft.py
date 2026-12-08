@@ -38,13 +38,15 @@ from dataset.frame_event_index import load_real_index, load_synthetic_index
 from dataset.frame_event_kubric import FrameEventKubric
 from dataset.frame_event_mixed import MixedFrameEventDataset, MixedFrameEventSampler, WeightedSourceSampler
 from model.event_faod_preserve_gate import FAODPreserveGateEventFusion
+from model.event_faod_preserve_phys_gate import FAODPreservePhysGateEventFusion
 from model.event_fspu_v2 import FSPUV2EventFusion, clean_obs_gate_loss, track_flow_loss
 from model.event_fspu_v3 import FSPUV3EventFusion, coarse_flow_loss
 from model.event_fspu_v4 import FSPUV4EventFusion
 from model.loss import Loss_Function
 from utils.tensorboard_utils import FrameEventTensorBoard
 from utils.train_utils import get_scheduler, load_args_from_yaml, load_pretrained_weights
-from utils.memory_training import build_ft_optimizer, MemoryTrainingSchedule, training_clip, supervised_clip
+from utils.memory_training import (MemoryTrainingSchedule, build_ft_optimizer, supervised_clip,
+                                   training_clip, validate_stage2_warmup)
 
 
 class RealFineTuneLoss(Loss_Function):
@@ -402,7 +404,8 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
     if args.event_fusion_type == "fspu_v2" and distill_config.get("enabled", False):
         flow_metrics += ("pred_distill_loss", "post_distill_loss")
     clean_gate_weight = float(getattr(args, "lambda_clean_gate", 0.0))
-    if (isinstance(fusion, (FSPUV2EventFusion, FSPUV3EventFusion, FSPUV4EventFusion, FAODPreserveGateEventFusion))
+    if (isinstance(fusion, (FSPUV2EventFusion, FSPUV3EventFusion, FSPUV4EventFusion,
+                            FAODPreserveGateEventFusion, FAODPreservePhysGateEventFusion))
             and clean_gate_weight > 0):
         flow_metrics += ("clean_gate_loss",)
     teacher = None
@@ -451,6 +454,9 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
                   f"linear loss-weight schedule={getattr(args, 'schedule_syn_weight', False)}", flush=True)
         print(f"Adaptation: {stages.steps} successful updates, T={stages.length}; "
               f"joint T={args.T}; recent/RGB memory={raw_model.M}/{raw_model.rgb_memory_size}", flush=True)
+        if stages.stage2_warmup_steps or hasattr(args, "stage2_new_lr"):
+            print(f"Stage 2 warmup={stages.stage2_warmup_steps}; "
+                  f"stage2_new_lr={getattr(args, 'stage2_new_lr', 3e-4)}", flush=True)
     previous_phase = None
     for epoch in range(start_epoch, args.epoch_num):
         if cli.max_steps is not None and steps >= cli.max_steps:
@@ -777,7 +783,9 @@ def main():
             raise ValueError("updates_per_epoch must be a positive integer")
         for source in args.real_sources:
             real_source_args(args, source)
-    if args.event_fusion_type not in {"recurrent", "faod", "faod_stride4", "faod_preserve", "faod_preserve_gate", "fspu", "fspu_v2", "fspu_v3", "fspu_v4"} or args.event_channels != 10:
+    if (args.event_fusion_type not in {"recurrent", "faod", "faod_stride4", "faod_preserve", "faod_preserve_gate",
+                                      "faod_preserve_phys_gate", "fspu", "fspu_v2", "fspu_v3", "fspu_v4"}
+            or args.event_channels != 10):
         raise ValueError("This entry expects a recurrent, FAOD or FSPU 10-channel FE model")
     if (args.event_fusion_type in {"fspu_v3", "fspu_v4"}
             and getattr(args, "feature_distill", {}).get("enabled", False)):
@@ -787,6 +795,11 @@ def main():
             or not math.isfinite(float(getattr(args, "memory_lr", args.lr)))
             or float(getattr(args, "memory_lr", args.lr)) <= 0):
         raise ValueError("Invalid memory learning rate or adaptation schedule")
+    gate_warmup_steps = int(getattr(args, "gate_warmup_steps", 0))
+    if gate_warmup_steps < 0 or (gate_warmup_steps and (
+            int(getattr(args, "adaptation_steps", 0)) > 0 or getattr(args, "freeze_rgb_tracker", False))):
+        raise ValueError("Require gate_warmup_steps >= 0 and no adaptation or tracker freeze during gate warmup")
+    validate_stage2_warmup(args)
     if cli.output_dir:
         args.output_dir = cli.output_dir
     rank, world_size = int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1))
