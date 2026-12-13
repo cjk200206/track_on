@@ -328,14 +328,53 @@ def train(model, loader, args, device, steps, overfit_one_batch, logger, rank=0)
             window_steps = 0
 
 
+def _is_stage1_new_parameter(name, model):
+    prefixes = ("backbone.event_fusion.", *getattr(model, "stage2_new_prefixes", ()))
+    if name.startswith(prefixes):
+        return True
+    if getattr(getattr(model, "prediction_head", None), "iterative", False):
+        if name.startswith("prediction_head.offset_layers.") and not name.startswith("prediction_head.offset_layers.0."):
+            return True
+    return False
+
+
+def build_optimizer(model, args, rank=0):
+    pretrained_lr = getattr(args, "pretrained_lr", None)
+    if pretrained_lr is None:
+        return torch.optim.AdamW(
+            (p for p in model.parameters() if p.requires_grad), lr=args.lr, weight_decay=args.wd
+        )
+    if args.checkpoint_path is None:
+        raise ValueError("pretrained_lr requires checkpoint_path to be set")
+    raw_model = model.module if isinstance(model, DistributedDataParallel) else model
+    new_params, pretrained_params = [], []
+    for name, parameter in raw_model.named_parameters():
+        if not parameter.requires_grad:
+            continue
+        if _is_stage1_new_parameter(name, raw_model):
+            new_params.append(parameter)
+        else:
+            pretrained_params.append(parameter)
+    groups = []
+    if new_params:
+        groups.append({"name": "new", "params": new_params, "lr": float(args.lr)})
+    if pretrained_params:
+        groups.append({"name": "pretrained", "params": pretrained_params, "lr": float(pretrained_lr)})
+    if rank == 0:
+        print(
+            f"Optimizer groups: new={sum(p.numel() for p in new_params)} params (lr={float(args.lr):g}), "
+            f"pretrained={sum(p.numel() for p in pretrained_params)} params (lr={float(pretrained_lr):g})",
+            flush=True,
+        )
+    return torch.optim.AdamW(groups, weight_decay=args.wd)
+
+
 def train_full(model, loader, val_loader, args, device, rank, logger, max_steps=None, skip_eval=False, resume_path=None,
                reset_best=False):
     accumulation = args.grad_accum_steps
     if accumulation < 1:
         raise ValueError("grad_accum_steps must be positive")
-    optimizer = torch.optim.AdamW(
-        (p for p in model.parameters() if p.requires_grad), lr=args.lr, weight_decay=args.wd
-    )
+    optimizer = build_optimizer(model, args, rank=rank)
     scheduler = get_scheduler(args, optimizer, loader, warmup=True)
     scaler = torch.GradScaler(enabled=args.amp, init_scale=float(getattr(args, "amp_init_scale", 65536)))
     skip_nonfinite_grad = getattr(args, "skip_nonfinite_grad", False)
