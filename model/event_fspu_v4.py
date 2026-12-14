@@ -23,6 +23,7 @@ class FSPUV4State:
     prev_step_has_event: torch.Tensor | None = None
     last_v8: torch.Tensor | None = None
     last_gate4: torch.Tensor | None = None
+    steps_since_rgb: torch.Tensor | None = None
 
 
 class SpatialConvGRU(nn.Module):
@@ -38,21 +39,24 @@ class SpatialConvGRU(nn.Module):
 
 
 class InnovationObsGate(nn.Module):
-    def __init__(self, gate_bias=3.5):
+    def __init__(self, gate_bias=3.5, use_norm_ratio=True, use_prior_uncertainty=False):
         super().__init__()
+        self.use_norm_ratio = use_norm_ratio
+        self.use_prior_uncertainty = use_prior_uncertainty
+        in_channels = 19 + int(use_norm_ratio) + (2 if use_prior_uncertainty else 0)
         self.contrast_stem = nn.Sequential(
             nn.Conv2d(3, 16, 3, stride=2, padding=1), nn.GroupNorm(4, 16), nn.GELU(),
             nn.Conv2d(16, 16, 3, stride=2, padding=1), nn.GroupNorm(4, 16), nn.GELU(),
         )
         self.head = nn.Sequential(
-            nn.Conv2d(20, 32, 1), nn.GroupNorm(8, 32), nn.GELU(),
+            nn.Conv2d(in_channels, 32, 1), nn.GroupNorm(8, 32), nn.GELU(),
             nn.Conv2d(32, 32, 3, padding=1), nn.GroupNorm(8, 32), nn.GELU(),
             nn.Conv2d(32, 1, 1),
         )
         nn.init.zeros_(self.head[-1].weight)
         nn.init.constant_(self.head[-1].bias, gate_bias)
 
-    def forward(self, rgb_image, rgb4, pred4, e4):
+    def forward(self, rgb_image, rgb4, pred4, e4, steps_since_rgb=None, phi8=None):
         with torch.autocast(device_type=e4.device.type, enabled=False):
             image = rgb_image.detach().float().clamp(0.0, 1.0)
             local_mean = F.avg_pool2d(image, 5, stride=1, padding=2, count_include_pad=False)
@@ -63,17 +67,29 @@ class InnovationObsGate(nn.Module):
             rgb_norm = rgb.norm(dim=1, keepdim=True).clamp_min(1e-4)
             pred_norm = pred.norm(dim=1, keepdim=True).clamp_min(1e-4)
             cosine = ((rgb * pred).sum(dim=1, keepdim=True) / (rgb_norm * pred_norm)).clamp(-1, 1)
-            norm_ratio = (rgb_norm / pred_norm).log().clamp(-4, 4)
+            inputs = [contrast, cosine]
+            if self.use_norm_ratio:
+                inputs.append((rgb_norm / pred_norm).log().clamp(-4, 4))
             event = e4.detach().float().norm(dim=1, keepdim=True).log1p()
             event_mean = F.avg_pool2d(event, 3, stride=1, padding=1)
-            return self.head(torch.cat((contrast, cosine, norm_ratio, event, event_mean), dim=1))
+            inputs.extend((event, event_mean))
+            if self.use_prior_uncertainty:
+                age = motion = torch.zeros_like(event)
+                if steps_since_rgb is not None:
+                    age = steps_since_rgb.detach().float().clamp_min(0).log1p()[:, None, None, None].expand_as(event)
+                if phi8 is not None:
+                    motion = F.interpolate(phi8.detach().float().norm(dim=1, keepdim=True).log1p(),
+                                           size=e4.shape[-2:], mode="bilinear", align_corners=False)
+                inputs.extend((age, motion))
+            return self.head(torch.cat(inputs, dim=1))
 
 
 class FSPUV4EventFusion(nn.Module):
     def __init__(self, event_channels, dim, pretrained_path=None, motion_dim=64, hidden_dim=128,
                  gate_bias=3.5, with_cp=False, corr_radius=4, align_groups=8, align_prev_offsets=3,
                  align_max_offset=6.0, align_center_bias=3.5, static_mix_init_bias=-2.0,
-                 detach_prev_sample=False, obs_gate_type="semantic"):
+                 detach_prev_sample=False, obs_gate_type="semantic",
+                 obs_gate_use_norm_ratio=True, obs_gate_prior_uncertainty=False):
         super().__init__()
         if align_groups < 1 or dim % align_groups or align_prev_offsets < 1:
             raise ValueError("Expected positive groups dividing the feature dimension and at least one offset")
@@ -111,7 +127,7 @@ class FSPUV4EventFusion(nn.Module):
         self.fuse4_res = conv_block(64, 64, 3)
         self.fuse4_out = nn.Conv2d(64, dim, 1)
         if obs_gate_type == "innovation":
-            self.obs_gate = InnovationObsGate(gate_bias)
+            self.obs_gate = InnovationObsGate(gate_bias, obs_gate_use_norm_ratio, obs_gate_prior_uncertainty)
         else:
             self.obs_gate = nn.Sequential(
                 conv_block(2 * dim + c_e, 64), conv_block(64, 64, 3), nn.Conv2d(64, 1, 1))
@@ -131,14 +147,16 @@ class FSPUV4EventFusion(nn.Module):
             scales = self.encoder(events)
         return (*scales, events.ne(0).flatten(1).any(dim=1))
 
-    def _update_with_logits(self, predicted, rgb, event, arrival, collect_logits, rgb_image):
+    def _update_with_logits(self, predicted, rgb, event, arrival, collect_logits, rgb_image,
+                            steps_since_rgb, phi8):
         indices = arrival.nonzero().flatten()
         gate = event.new_zeros(event.shape[0], 1, *event.shape[-2:])
         logits = gate if collect_logits else None
         if indices.numel():
             observation, prior, event_step = rgb[0][indices], predicted[0][indices], event[indices]
             if self.obs_gate_type == "innovation":
-                raw_logits = self.obs_gate(rgb_image[indices], observation, prior, event_step)
+                raw_logits = self.obs_gate(rgb_image[indices], observation, prior, event_step,
+                                           steps_since_rgb=steps_since_rgb[indices], phi8=phi8[indices])
             else:
                 raw_logits = self.obs_gate(torch.cat((observation, prior, event_step), dim=1))
             gate = gate.index_copy(0, indices, raw_logits.sigmoid())
@@ -174,7 +192,7 @@ class FSPUV4EventFusion(nn.Module):
         return offset.reshape(batch, groups, offsets, 2, height, width), weights.softmax(dim=2), beta
 
     def _advance(self, rgb, event, anchor, prev_vis, flow8, hidden8, prev_e16, corr_valid, active, arrival,
-                 collect_logits, rgb_image):
+                 collect_logits, rgb_image, elapsed_steps):
         with torch.autocast(device_type=flow8.device.type, enabled=False):
             e4, e8, e16 = event
             mask = active[:, None, None, None]
@@ -213,7 +231,8 @@ class FSPUV4EventFusion(nn.Module):
             low_res = (torch.where(mask, warp_features(value, resize_warp(phi8, value.shape[-2:])), value)
                        for value in anchor[2:])
             predicted = (pred4, pred8, *low_res)
-            outputs, logits, gate = self._update_with_logits(predicted, rgb, e4, arrival, collect_logits, rgb_image)
+            outputs, logits, gate = self._update_with_logits(
+                predicted, rgb, e4, arrival, collect_logits, rgb_image, steps_since_rgb=elapsed_steps, phi8=phi8)
         return outputs, predicted, h8, (v16, v8, phi8), logits, gate
 
     def step(self, rgb_features, event_features, img_ifnew, state, return_aux=False,
@@ -233,16 +252,19 @@ class FSPUV4EventFusion(nn.Module):
             gate = e4.new_ones(e4.shape[0], 1, *e4.shape[-2:])
             logits = e4.new_zeros(e4.shape[0], 1, *e4.shape[-2:]) if collect_logits else None
             state.anchor = rgb
+            state.steps_since_rgb = e4.new_zeros(e4.shape[0], dtype=torch.float32)
             e16, step_has_event = torch.zeros_like(e16), active
         else:
             active = state.has_event | step_has_event
+            elapsed_steps = state.steps_since_rgb + 1.0
             inputs = (rgb, (e4, e8, e16), state.anchor, state.prev_vis, state.flow8, state.hidden8,
                       state.prev_e16, state.prev_step_has_event & step_has_event, active, img_ifnew,
-                      collect_logits, rgb_image)
+                      collect_logits, rgb_image, elapsed_steps)
             if self.with_cp and self.training and torch.is_grad_enabled():
                 outputs, predicted, h8, flows, logits, gate = checkpoint(self._advance, *inputs, use_reentrant=False)
             else:
                 outputs, predicted, h8, flows, logits, gate = self._advance(*inputs)
+            state.steps_since_rgb = torch.where(img_ifnew, torch.zeros_like(elapsed_steps), elapsed_steps)
             state.anchor = tuple(torch.where(arrival, value, old) for value, old in zip(outputs, state.anchor))
         state.last_v8 = flows[1].detach().float()
         state.last_gate4 = gate.detach().float()

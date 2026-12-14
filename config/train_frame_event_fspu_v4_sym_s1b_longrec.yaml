@@ -1,0 +1,89 @@
+# Phase 1B: weights only, fresh 48-epoch warmup + cosine schedule. Do not use --resume.
+event_kubric_root: data/event_kubric
+event_kubric_sources:
+  - {name: train_batch, weight: 21, val_fraction: 0.1}
+  - {name: train_seq, weight: 21, val_fraction: 0.1}
+  - {name: train_batch_panning, weight: 14, val_fraction: 0.1}
+  - {name: train_seq_panning, weight: 14, val_fraction: 0.1}
+  - {name: fast_batch, weight: 9, val_fraction: 0.1}
+  - {name: fast_seq, weight: 9, val_fraction: 0.1}
+  - {name: fast_batch_panning, weight: 6, val_fraction: 0.1}
+  - {name: fast_seq_panning, weight: 6, val_fraction: 0.1}
+split_seed: 1234
+samples_per_epoch: 9024
+checkpoint_path: outputs/frame_event_fspu_v4_sym_stage1/20261209_181342/epoch_0048.pt
+train_event_only: false
+output_dir: outputs/frame_event_fspu_v4_sym_s1b_longrec
+
+input_size: [384, 512]
+T: 24
+warmup_steps: 24
+warmup_fallback: true
+N: 192
+val_points: 128
+frame_interval: 4
+frame_interval_weights: {1: 1, 2: 2, 4: 3, 8: 3, 12: 2, 16: 1}
+rgb_degradation: {hard_degrade_clip_prob: 0.25, align_teacher_color: false, kind_weights: [0.45, 0.30, 0.25], overexp_local_prob: 0.9}
+spatial_augmentation: true
+spatial_scale_range: [1.0, 1.2]
+eval_start: null
+bs: 1
+num_workers: 8
+val_num_workers: 4
+
+M: 24
+D: 256
+K: 16
+decoder_layer_num: 3
+predicton_head_layer_num: 3
+rerank_layer_num: 3
+vit_backbone: dinov3_s_plus
+vit_pretrained_path: checkpoints/dinov3_hf/vits16plus_lvd1689m
+vit_upsample_factor: 1.143
+grad_checkpoint: true
+event_channels: 10
+event_fusion_type: fspu_v4
+event_encoder: etap
+event_pretrained_path: checkpoints/ETAP_v1_cvpr25.pth
+fspu_motion_dim: 64
+fspu_hidden_dim: 128
+fspu_corr_radius: 4
+fspu_align_groups: 8
+fspu_align_prev_offsets: 3
+fspu_align_max_offset: 6.0
+fspu_align_center_bias: 3.5
+fspu_static_mix_init_bias: -2.0
+fspu_detach_prev_sample: false
+obs_gate_init_bias: 3.5
+obs_gate_use_norm_ratio: false
+obs_gate_prior_uncertainty: true
+lambda_flow_sup: 2.0
+flow_scale_weights: [0.5, 0.5]
+flow_sup_beta: 1.0
+lambda_clean_gate: 0.0
+
+pixel_center_coords: true
+fspu_obs_gate_type: innovation
+iterative_prediction_head: true
+offset_clamp_max: 12.0
+flow_augmented_rerank: true
+rerank_c2_fusion: false
+modality_memory_reliability: false
+
+lambda_patch_cls: 3.0
+delta_v: 0.8
+# 6 GPUs x batch 1 x accumulation 4 = effective batch 24.
+# 9,024 samples / 24 = 376 updates per epoch; 48 epochs = 18,048 updates.
+epoch_num: 48
+grad_accum_steps: 4
+warmup_ratio: 0.02
+save_every: 8
+overfit_steps: 100
+log_every: 20
+lr: 0.00015
+pretrained_lr: 0.0000375
+wd: 0.00001
+amp: true
+amp_init_scale: 1024
+skip_nonfinite_grad: true
+seed: 1234

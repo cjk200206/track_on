@@ -66,7 +66,9 @@ class EventBackbone(Backbone):
                 align_center_bias=getattr(args, "fspu_align_center_bias", 3.5),
                 static_mix_init_bias=getattr(args, "fspu_static_mix_init_bias", -2.0),
                 detach_prev_sample=getattr(args, "fspu_detach_prev_sample", False),
-                obs_gate_type=getattr(args, "fspu_obs_gate_type", "semantic"))
+                obs_gate_type=getattr(args, "fspu_obs_gate_type", "semantic"),
+                obs_gate_use_norm_ratio=getattr(args, "obs_gate_use_norm_ratio", True),
+                obs_gate_prior_uncertainty=getattr(args, "obs_gate_prior_uncertainty", False))
         elif fusion_type == "fspu_v3":
             self.event_fusion = FSPUV3EventFusion(
                 event_channels, self.D, pretrained_path=getattr(args, "event_pretrained_path", None),

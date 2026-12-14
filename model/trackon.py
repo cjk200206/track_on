@@ -193,6 +193,7 @@ class Track_On2(nn.Module):
     def stage2_new_prefixes(self):
         return tuple(prefix for enabled, prefix in (
             (self.reranking_head.flow_augmented, "reranking_head.motion_embed."),
+            (self.prediction_head.local_corr_mode != "none", "prediction_head.corr_embed."),
             (self.rerank_c2_weight is not None, "rerank_c2_weight"),
             (self.modality_memory_reliability, "memory_reliability."),
         ) if enabled)
@@ -253,20 +254,23 @@ class Track_On2(nn.Module):
         return result if with_indices else (*result, None)
 
     def _predict_position(self, q, features, patches, rerank_scores, memory, history, mask,
-                          f_scales=None, top_k_indices=None):
+                          f_scales=None, top_k_indices=None, q_init=None, f_fused=None):
         """Share localization between training, online and streaming inference."""
-        if self.candidate_scorer is None:
+        c2 = None
+        if self.candidate_scorer is None or self.prediction_head.local_corr_mode == "c2_window":
             c2 = self.multiscale_correlation(q, *features, trajectory_history=history,
                                             temporal_mask=mask, stage=1)
             if self.rerank_c2_weight is not None and top_k_indices is not None:
                 bonus = self.rerank_c2_weight * F.softmax(rerank_scores.float(), dim=-1)
                 c2 = c2.scatter_add(-1, top_k_indices, bonus.to(c2.dtype))
+        head_inputs = dict(f_scales=f_scales, q_init=q_init, f_fused=f_fused, c2=c2)
+        if self.candidate_scorer is None:
             patch = indices_to_coords(c2.detach().argmax(-1).unsqueeze(1),
                                      self.input_size, self.stride).squeeze(1)
-            offsets, visibility, uncertainty = self.prediction_head(q, *features, patch, f_scales=f_scales)
+            offsets, visibility, uncertainty = self.prediction_head(q, *features, patch, **head_inputs)
             return patch, offsets, visibility, uncertainty, c2, None
 
-        offsets, visibility, uncertainty = self.prediction_head(q, *features, patches, f_scales=f_scales)
+        offsets, visibility, uncertainty = self.prediction_head(q, *features, patches, **head_inputs)
         positions = patches[0] + offsets[-1]
         scores = self.candidate_scorer(positions, features, memory, history, mask, self.t_embedding)
         # Initialization uses the already supervised reranking head, not empty tokens.
@@ -509,7 +513,7 @@ class Track_On2(nn.Module):
                 memory_mask_t, history_t = bank.mask, bank.history
                 rgb_bank = None if rgb_memories is None else rgb_memories[b].select(available_queries)
                 
-                q_t = query_init[b, available_queries].clone().unsqueeze(0)      # (1, N_t, D)
+                q_init = query_init[b, available_queries].unsqueeze(0)           # (1, N_t, D)
 
                 f_fused_t = f_fused[b, t].unsqueeze(0)                           # (1, P, D)
                 f4_t = f4[b, t].unsqueeze(0)                                     # (1, P, D)
@@ -517,7 +521,7 @@ class Track_On2(nn.Module):
                 f16_t = f16[b, t].unsqueeze(0)                                   # (1, P // 16, D)
                 f32_t = f32[b, t].unsqueeze(0)                                   # (1, P // 64, D)
 
-                q_t = self._decode_queries(q_t, f_fused_t, bank, rgb_bank, p_mask=p_mask)
+                q_t = self._decode_queries(q_init, f_fused_t, bank, rgb_bank, p_mask=p_mask)
                 # === === ===
 
                 # === Re-ranking ===
@@ -538,7 +542,8 @@ class Track_On2(nn.Module):
                 q_t = self.projection2(q_t)                                                             # (1, N_t, D)
                 p_patch, o, v_logit, u_logit, c2, candidates = self._predict_position(
                     q_t, (f4_t, f8_t, f16_t, f32_t), p_patch_top_k, s_logit_top_k,
-                    bank.values, history_t, memory_mask_t, f_scales=f_scales, top_k_indices=top_k_indices)
+                    bank.values, history_t, memory_mask_t, f_scales=f_scales, top_k_indices=top_k_indices,
+                    q_init=q_init, f_fused=f_fused_t)
                 # === === ===
 
                 C1[b, t, available_queries] = c1.squeeze(0).float()         # (1, N_t, P) 
@@ -683,10 +688,10 @@ class Track_On2(nn.Module):
                     query_init[b, idxs] = centers                                                                      # (N_now_t, D)
                 # === === ===
                 
-                q_t = query_init[b, available_queries].clone().unsqueeze(0)      # (1, N_t, D)
+                q_init = query_init[b, available_queries].unsqueeze(0)           # (1, N_t, D)
 
 
-                q_t = self._decode_queries(q_t, f_fused_t, bank, rgb_bank, p_mask=0)
+                q_t = self._decode_queries(q_init, f_fused_t, bank, rgb_bank, p_mask=0)
                 # === === ===
 
                 # === Re-ranking ===
@@ -698,7 +703,8 @@ class Track_On2(nn.Module):
 
                 p_patch, o, v_logit, u_logit, _, _ = self._predict_position(
                     q_t, (f4_t, f8_t, f16_t, f32_t), p_patch_top_k, s_logit_top_k,
-                    bank.values, history_t, memory_mask_t, top_k_indices=top_k_indices)
+                    bank.values, history_t, memory_mask_t, top_k_indices=top_k_indices,
+                    q_init=q_init, f_fused=f_fused_t)
                 # === === ===
 
                 P[b, t, available_queries] = p_patch[0] + o[-1]                   # (1, N_t, 2)
@@ -797,7 +803,8 @@ class Track_On2(nn.Module):
 
         p_patch, o, v_logit, u_logit, _, _ = self._predict_position(
             q_t, (f4_t, f8_t, f16_t, f32_t), p_patch_top_k, s_logit_top_k,
-            point_memory, history_t, memory_mask_t, top_k_indices=top_k_indices)
+            point_memory, history_t, memory_mask_t, top_k_indices=top_k_indices,
+            q_init=q_init.unsqueeze(0), f_fused=f_fused_t)
         # === === ===
 
         # === Final predictions (point_mechanism='a') ===

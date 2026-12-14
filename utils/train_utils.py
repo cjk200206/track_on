@@ -264,6 +264,18 @@ def load_pretrained_weights(model, checkpoint_path, extra_allowed_missing_prefix
                 "0.0.weight", "0.0.bias", "0.1.weight", "0.1.bias",
                 "1.0.weight", "1.0.bias", "1.1.weight", "1.1.bias", "2.weight", "2.bias",
             )}
+            weight_key = gate_prefix + "head.0.weight"
+            weight = state_dict.get(weight_key)
+            target = expected[weight_key]
+            if weight is not None and weight.shape == (target.shape[0], 20, 1, 1) and target.shape[1] != 20:
+                # Legacy channels: contrast, cosine, norm ratio, event, event mean.
+                adapted = weight.new_zeros(target.shape)
+                adapted[:, :17] = weight[:, :17]
+                if frontend.obs_gate.use_norm_ratio:
+                    adapted[:, 17:20] = weight[:, 17:20]
+                else:
+                    adapted[:, 17:19] = weight[:, 18:20]
+                state_dict[weight_key] = adapted
             if source_gate == semantic_gate:
                 for key in source_gate:
                     del state_dict[key]

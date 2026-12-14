@@ -337,7 +337,7 @@ class FrameEventReal(Dataset):
         events[0] = 0  # Discard events before this clip's RGB/query initialization.
         drop_weights = getattr(args, "rgb_drop_stride_weights", None) if self.training else None
         drop = 1
-        if args.dataset == "dsec" and drop_weights:
+        if drop_weights:
             weights = np.asarray(list(drop_weights.values()), dtype=np.float64)
             drop = int(rng.choice(list(drop_weights), p=weights / weights.sum()))
         new_rgb = np.arange(length) % (args.rgb_native_interval // stride * drop) == 0

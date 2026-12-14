@@ -39,6 +39,23 @@ def memory_parameter(name):
 
 
 def build_ft_optimizer(model, args):
+    optimizer = _base_ft_optimizer(model, args)
+    for group, prefix in (("obs_gate", OBS_GATE_PREFIX), ("local_corr", "prediction_head.corr_embed.")):
+        lr = getattr(args, group + "_lr", None)
+        if lr is None:
+            continue
+        selected = [p for name, p in model.named_parameters() if p.requires_grad and name.startswith(prefix)]
+        if not selected or not math.isfinite(float(lr)) or float(lr) <= 0:
+            raise ValueError(f"{group}_lr requires a positive rate and trainable {prefix} parameters")
+        moved = set(selected)
+        for base in optimizer.param_groups:
+            base["params"] = [p for p in base["params"] if p not in moved]
+        optimizer.param_groups = [base for base in optimizer.param_groups if base["params"]]
+        optimizer.add_param_group({"name": group, "params": selected, "lr": float(lr)})
+    return optimizer
+
+
+def _base_ft_optimizer(model, args):
     parameters = [(name, parameter) for name, parameter in model.named_parameters()
                   if parameter.requires_grad]
     if validate_stage2_warmup(args) or hasattr(args, "stage2_new_lr"):

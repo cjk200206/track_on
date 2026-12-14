@@ -80,6 +80,8 @@ def make_loader(args, training, rank=0, world_size=1):
     dataset = FrameEventKubric(
         root=args.event_kubric_root if mixed_sources else (args.train_root if training else args.val_root),
         clip_length=args.T,
+        warmup_steps=int(getattr(args, "warmup_steps", 0)) if training else 0,
+        warmup_fallback=bool(getattr(args, "warmup_fallback", True)),
         num_points=args.N if training else getattr(args, "val_points", args.N),
         crop_size=args.input_size,
         frame_interval=args.frame_interval,
@@ -430,21 +432,26 @@ def train_full(model, loader, val_loader, args, device, rank, logger, max_steps=
             if batch_index >= batch_limit:
                 break
             batch = move_batch(raw_batch, device)
-            queries = get_queries(batch["tracks"], batch["visibility"])
+            prefix = int(batch["warmup_steps"][0]) if "warmup_steps" in batch else 0
+            tracks, visibility = batch["tracks"], batch["visibility"]
+            query_end = prefix or tracks.shape[1]
+            queries = get_queries(tracks[:, :query_end], visibility[:, :query_end])
             window_start = (batch_index // accumulation) * accumulation
             window_size = min(accumulation, batch_limit - window_start)
             update_now = batch_index - window_start + 1 == window_size
             sync = model.no_sync() if isinstance(model, DistributedDataParallel) and not update_now else nullcontext()
             with sync:
                 with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=args.amp):
-                    prediction = model(batch["video"], queries.clone(), events=batch["events"], img_ifnew=batch["img_ifnew"])
-                    losses = loss_fn(prediction, batch["tracks"], batch["visibility"], queries[..., 0].long())
+                    prediction = model(batch["video"], queries.clone(), events=batch["events"],
+                                       img_ifnew=batch["img_ifnew"], warmup_steps=prefix)
+                    losses = loss_fn(prediction, tracks[:, prefix:], visibility[:, prefix:],
+                                     queries[..., 0].long() - prefix)
                     loss = sum(losses)
                     if flow_weight > 0:
                         flows = prediction.get("flow_predictions")
                         flow_loss = (coarse_flow_loss(
                             flows, batch["tracks"], batch["visibility"], batch.get("label_valid"),
-                            batch["img_ifnew"], 0, batch["video"].shape[-2:],
+                            batch["img_ifnew"], prefix, batch["video"].shape[-2:],
                             beta=getattr(args, "flow_sup_beta", 1.0),
                             scale_weights=getattr(args, "flow_scale_weights", (0.5, 0.5)))
                             if flows is not None else loss.new_zeros(()))
@@ -452,7 +459,7 @@ def train_full(model, loader, val_loader, args, device, rank, logger, max_steps=
                         losses = (*losses, flow_loss)
                     if gate_weight > 0:
                         logits = prediction.get("obs_gate_logits")
-                        gate_loss = (clean_obs_gate_loss(logits, batch["img_ifnew"], batch.get("rgb_degraded"), 0)
+                        gate_loss = (clean_obs_gate_loss(logits, batch["img_ifnew"], batch.get("rgb_degraded"), prefix)
                                      if logits is not None else loss.new_zeros(()))
                         loss = loss + gate_weight * gate_loss
                         losses = (*losses, gate_loss)

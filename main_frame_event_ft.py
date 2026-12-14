@@ -656,8 +656,13 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
             training_metrics.update(distill_metrics)
             flow_offset = metric_offset + 4 * len(frequency_keys)
             training_metrics.update(zip(flow_metrics, means[flow_offset:flow_offset + len(flow_metrics)]))
-            lr_name = "new_frontend_lr" if getattr(args, "new_frontend_lr", None) is not None else "memory_lr"
-            training_metrics[lr_name] = optimizer.param_groups[-1]["lr"]
+            if getattr(args, "obs_gate_lr", None) is not None or getattr(args, "local_corr_lr", None) is not None:
+                group_lrs = {g["name"] + "_lr": g["lr"] for g in optimizer.param_groups
+                             if g.get("name") in {"new_frontend", "obs_gate", "local_corr"}}
+            else:
+                lr_name = "new_frontend_lr" if getattr(args, "new_frontend_lr", None) is not None else "memory_lr"
+                group_lrs = {lr_name: optimizer.param_groups[-1]["lr"]}
+            training_metrics.update(group_lrs)
             logger.training(steps, loss=means[0], components=components,
                             lr=optimizer.param_groups[0]["lr"], epoch=epoch + 1, grad_norm=norm,
                             optimizer_updated=updated, amp_scale=scaler.get_scale(), microbatches=window_size,
@@ -670,8 +675,7 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
                           "successful_updates": successful_updates, "clip_length": clip_length}
                 record.update(distill_metrics)
                 record.update((name, training_metrics[name]) for name in flow_metrics)
-                if getattr(args, "new_frontend_lr", None) is not None:
-                    record["new_frontend_lr"] = optimizer.param_groups[-1]["lr"]
+                record.update((key, value) for key, value in group_lrs.items() if key != "memory_lr")
                 if mixture:
                     record["mixture"] = mixture
                 with (run_dir / "train_metrics.jsonl").open("a") as handle:

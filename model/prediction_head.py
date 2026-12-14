@@ -66,8 +66,46 @@ class Prediction_Head(nn.Module):
                                      self.P + self.P // 4 + self.P // 16]) # (4)
         self.register_buffer("start_levels", start_levels, persistent=False)
 
+        self.local_corr_mode = getattr(args, "local_corr_mode", "none")
+        if self.local_corr_mode != "none":
+            if not self.iterative or self.local_corr_mode not in {"q_init_fpn", "c2_window"}:
+                raise ValueError("Local correlation requires iterative prediction and q_init_fpn or c2_window")
+            window = getattr(args, "local_corr_window", 5)
+            if window < 1 or window % 2 != 1:
+                raise ValueError("local_corr_window must be positive and odd")
+            spacings = getattr(args, "local_corr_spacings", None)
+            self.local_corr_spacings = tuple(spacings) if spacings is not None else (0.0, 4.0, 2.0)
+            if len(self.local_corr_spacings) != self.layer_num:
+                raise ValueError("Expected one local_corr_spacings entry per offset layer")
+            axis = torch.arange(window, dtype=torch.float32) - window // 2
+            dy, dx = torch.meshgrid(axis, axis, indexing="ij")
+            self.register_buffer("corr_grid", torch.stack((dx, dy), -1).reshape(-1, 2), persistent=False)
+            self.corr_embed = nn.Sequential(nn.Linear(window ** 2, 64), nn.GELU(), nn.Linear(64, self.D))
+            nn.init.zeros_(self.corr_embed[-1].weight)
+            nn.init.zeros_(self.corr_embed[-1].bias)
 
-    def forward(self, q_t, h4, h8, h16, h32, target_coordinates, f_scales=None):
+    def _local_corr(self, centers, scale_wh, spacing, q_init, f_fused, c2):
+        # centers already includes the optional half-pixel shift. Keep K candidates per query together.
+        with torch.autocast(device_type=centers.device.type, enabled=False):
+            grid = centers.float().unsqueeze(2) + self.corr_grid * spacing
+            grid = 2 * (grid / scale_wh) - 1
+            if self.local_corr_mode == "q_init_fpn":
+                features = f_fused.float().transpose(1, 2).reshape(1, self.D, self.Hf, self.Wf)
+                sampled = F.grid_sample(features, grid, padding_mode="border", align_corners=False)
+                sampled = sampled.permute(0, 2, 3, 1).reshape(1, q_init.shape[1], -1, self.D)
+                query = F.normalize(q_init.detach().float(), dim=-1)
+                corr = (query.unsqueeze(2) * F.normalize(sampled, dim=-1)).sum(-1)
+                return corr.reshape(grid.shape[:-1])
+
+            maps = c2.detach().float().reshape(-1, 1, self.Hf, self.Wf)
+            grid = grid.reshape(maps.shape[0], -1, grid.shape[2], 2)
+            corr = F.grid_sample(maps, grid, padding_mode="border", align_corners=False)
+            corr = corr.reshape(1, centers.shape[1], -1)
+            std, mean = torch.std_mean(corr, dim=-1, correction=0, keepdim=True)
+            return (corr - mean) / std.clamp_min(1e-6)
+
+    def forward(self, q_t, h4, h8, h16, h32, target_coordinates, f_scales=None,
+                q_init=None, f_fused=None, c2=None):
         # :args q_t: (1, N, D)
         # :args h4: (1, P, D)
         # :args f8: (1, P // 4, D)
@@ -117,6 +155,9 @@ class Prediction_Head(nn.Module):
                                                     start_levels=self.start_levels)
 
             if self.iterative:
+                if self.local_corr_mode != "none" and self.local_corr_spacings[i] > 0:
+                    corr = self._local_corr(centers, scale_wh, self.local_corr_spacings[i], q_init, f_fused, c2)
+                    q_t_offset = q_t_offset + self.corr_embed(corr).to(q_t_offset.dtype)
                 cumulative = cumulative + self.offset_layers[i](q_t_offset).float() * self.layer_radii[i]
                 current_coords = base_coords + cumulative
                 offset = cumulative
