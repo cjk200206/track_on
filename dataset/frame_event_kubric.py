@@ -35,6 +35,7 @@ class FrameEventKubric(Dataset):
         feature_distill=False,
         frame_interval_weights=None,
         rgb_degradation=None,
+        load_events=True,
     ):
         self.root = Path(root)
         self.clip_length = clip_length
@@ -53,6 +54,7 @@ class FrameEventKubric(Dataset):
         self.feature_distill = feature_distill
         self.frame_interval_weights = frame_interval_weights
         self.rgb_degradation = rgb_degradation if training else None
+        self.load_events = load_events
         if not 1 <= self.min_query_points <= num_points:
             raise ValueError("min_query_points must be between 1 and num_points")
         if (len(self.spatial_scale_range) != 2 or not np.isfinite(self.spatial_scale_range).all()
@@ -208,20 +210,25 @@ class FrameEventKubric(Dataset):
                     rgb = degradation(rgb, step, lambda offset: read_rgb(max(1, rgb_index - offset)))
                 previous_rgb_index = rgb_index
             frames.append(rgb)
-            event_path = event_dir / f"{int(annotation_index):03d}.h5"
-            event_maps.append(self._read_event(event_path))
+            if self.load_events:
+                event_path = event_dir / f"{int(annotation_index):03d}.h5"
+                event_maps.append(self._read_event(event_path))
             new_frame.append(interval % frame_interval == 0)
 
         video = np.stack(frames)
-        events = np.stack(event_maps).astype(np.float32, copy=False)
-        events[0] = 0  # No interval precedes this clip's RGB/query initialization.
-        if events.shape[-1] != 10 or video.shape[1:3] != events.shape[1:3]:
-            raise ValueError(f"{sequence}: expected aligned RGB and 10-channel time surfaces")
+        if self.load_events:
+            events = np.stack(event_maps).astype(np.float32, copy=False)
+            events[0] = 0  # No interval precedes this clip's RGB/query initialization.
+            if events.shape[-1] != 10 or video.shape[1:3] != events.shape[1:3]:
+                raise ValueError(f"{sequence}: expected aligned RGB and 10-channel time surfaces")
+            events_tensor = self._transform_maps(events, transform)
+        else:
+            events_tensor = torch.empty((length, 0, *self.crop_size), dtype=torch.float32)
 
         sample = {
             "warmup_steps": torch.tensor(prefix),
             "video": self._transform_maps(video, transform),
-            "events": self._transform_maps(events, transform),
+            "events": events_tensor,
             "tracks": torch.from_numpy(np.ascontiguousarray(tracks[:, selected])).float(),
             "visibility": torch.from_numpy(np.ascontiguousarray(visible[:, selected])),
             "img_ifnew": torch.tensor(new_frame, dtype=torch.bool),

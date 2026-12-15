@@ -230,6 +230,7 @@ def make_loaders(args, rank, world_size, run_dir, sequences=None, resume=False,
             feature_distill=getattr(args, "feature_distill", {}).get("enabled", False),
             frame_interval_weights=getattr(args, "synthetic_frame_interval_weights", None),
             rgb_degradation=getattr(args, "rgb_degradation", None),
+            load_events=getattr(args, "event_channels", 10) > 0,
         )
     if multi_source:
         ranges = {"synthetic": (len(train_set), len(synthetic_set))} if mixed else {}
@@ -297,7 +298,7 @@ def inspect_data(loader, run_dir):
     sample = loader.dataset[0]
     for key, value in sample.items():
         print(f"{key}: {tuple(value.shape)}, {value.dtype}")
-    assert sample["img_ifnew"][0] and not sample["events"][0].any()
+    assert sample["img_ifnew"][0] and (sample["events"].shape[1] == 0 or not sample["events"][0].any())
     assert torch.equal(sample["queries"][:, 1:], sample["tracks"][0])
     assert all(torch.isfinite(value).all() for value in sample.values())
     new_steps = sample["img_ifnew"].nonzero().flatten().tolist()
@@ -307,7 +308,10 @@ def inspect_data(loader, run_dir):
     panels = []
     for step in (0, 1, len(sample["video"]) - 1):
         rgb = Image.fromarray(sample["video"][step].byte().permute(1, 2, 0).numpy())
-        event = Image.fromarray((sample["events"][step].amax(0).clamp(0, 1) * 255).byte().numpy()).convert("RGB")
+        if sample["events"].shape[1] > 0:
+            event = Image.fromarray((sample["events"][step].amax(0).clamp(0, 1) * 255).byte().numpy()).convert("RGB")
+        else:
+            event = Image.new("RGB", rgb.size)
         for panel in (rgb, event):
             draw = ImageDraw.Draw(panel)
             draw.text((8, 8), f"native={sample['frame_indices'][step].item()} new_rgb={bool(sample['img_ifnew'][step])}", fill="orange")
@@ -349,13 +353,15 @@ def evaluate(model, loader, args, device, weights=None):
     if dist.is_initialized():
         for buffer in model.buffers():
             dist.broadcast(buffer, src=0)
+    rgb_only = getattr(args, "event_channels", 10) == 0
     totals = torch.zeros(3, dtype=torch.float64, device=device)
     for raw_batch in loader:
         batch = move_batch(raw_batch, device)
         prefix = int(batch["warmup_steps"][0])
         with torch.autocast("cuda", dtype=torch.float16, enabled=args.amp):
             out = model(batch["video"], batch["queries"].clone(), p_mask=0,
-                        events=batch["events"], img_ifnew=batch["img_ifnew"], warmup_steps=prefix)
+                        events=None if rgb_only else batch["events"],
+                        img_ifnew=None if rgb_only else batch["img_ifnew"], warmup_steps=prefix)
         batch = supervised_clip(batch)
         after = torch.arange(batch["tracks"].shape[1], device=device)[None, :, None] > batch["queries"][:, None, :, 0]
         mask = batch["label_valid"] & batch["visibility"] & after
@@ -381,7 +387,8 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
     optimizer = build_ft_optimizer(raw_model, args)
     scheduler = get_scheduler(args, optimizer, loader, warmup=getattr(args, "warmup_ratio", 0) > 0)
     stages = MemoryTrainingSchedule(raw_model, args)
-    fusion = raw_model.backbone.event_fusion
+    rgb_only = getattr(args, "event_channels", 10) == 0
+    fusion = getattr(raw_model.backbone, "event_fusion", None)
     uses_coarse_flow = isinstance(fusion, (FSPUV3EventFusion, FSPUV4EventFusion))
     refine_warmup = (int(getattr(args, "fspu_refine_warmup_epochs", 0))
                      if isinstance(fusion, FSPUV2EventFusion) else 0)
@@ -501,8 +508,10 @@ def train(model, loader, val_loader, args, cli, device, rank, run_dir, split, lo
             with sync:
                 with torch.autocast("cuda", dtype=torch.float16, enabled=args.amp):
                     teacher_features = teacher(batch["teacher_video"]) if teacher is not None else None
-                    out = model(batch["video"], batch["queries"].clone(), events=batch["events"],
-                                img_ifnew=batch["img_ifnew"], p_mask=args.memory_mask_probability,
+                    out = model(batch["video"], batch["queries"].clone(),
+                                events=None if rgb_only else batch["events"],
+                                img_ifnew=None if rgb_only else batch["img_ifnew"],
+                                p_mask=args.memory_mask_probability,
                                 warmup_steps=prefix, teacher_features=teacher_features)
                     if uses_coarse_flow:
                         out["flow_sup_loss"] = coarse_flow_loss(
@@ -787,10 +796,12 @@ def main():
             raise ValueError("updates_per_epoch must be a positive integer")
         for source in args.real_sources:
             real_source_args(args, source)
-    if (args.event_fusion_type not in {"recurrent", "faod", "faod_stride4", "faod_preserve", "faod_preserve_gate",
-                                      "faod_preserve_phys_gate", "fspu", "fspu_v2", "fspu_v3", "fspu_v4"}
-            or args.event_channels != 10):
-        raise ValueError("This entry expects a recurrent, FAOD or FSPU 10-channel FE model")
+    rgb_only = getattr(args, "event_channels", 0) == 0 and getattr(args, "event_fusion_type", "simple") == "simple"
+    if not rgb_only and (args.event_fusion_type not in {"recurrent", "faod", "faod_stride4", "faod_preserve",
+                                                        "faod_preserve_gate", "faod_preserve_phys_gate", "fspu",
+                                                        "fspu_v2", "fspu_v3", "fspu_v4"}
+                         or args.event_channels != 10):
+        raise ValueError("This entry expects a pure-RGB simple model or a recurrent, FAOD or FSPU 10-channel FE model")
     if (args.event_fusion_type in {"fspu_v3", "fspu_v4"}
             and getattr(args, "feature_distill", {}).get("enabled", False)):
         raise ValueError(f"{args.event_fusion_type} requires feature_distill.enabled=false")

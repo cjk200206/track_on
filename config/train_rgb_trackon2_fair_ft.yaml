@@ -1,0 +1,94 @@
+# F1 Fairness Baseline: Pure-RGB Official Track-On2 fine-tuned on the exact same
+# Event-Kubric + ERF + DSEC (5:3:2) mixture, pseudo-labels, splits, and RGB degradations.
+# Permanent architecture-agnostic baseline (saves ep20 for equal Stage-2 budget and ep30 for convergence proof).
+# Effective batch 16: 4 GPUs x accumulation 4, or 1 GPU x accumulation 16.
+real_sources:
+  - name: erf
+    dataset: erf
+    root: /remote-home/share/cjk/track_on/data/erf_x170/train
+    event_root: /remote-home/share/cjk/track_on/data/erf_x170/erf_time_surfaces/train
+    event_stride_weights: {2: 2, 4: 2, 8: 1}
+    label_root: /remote-home/share/cjk/track_on/data/erf_x170/erf_pseudo_labels/train/stride_2_t96
+    rgb_native_interval: 16
+  - name: dsec
+    dataset: dsec
+    root: /remote-home/share/cjk/datasets/DSEC/train
+    event_root: /remote-home/share/cjk/datasets/DSEC/dsec_time_surfaces/train/stride_1
+    label_root: /remote-home/share/cjk/datasets/DSEC/dsec_pseudo_labels/train/stride_1_t48
+    event_native_stride: 1
+    rgb_native_interval: 2
+
+checkpoint_path: checkpoints/trackon2_dinov3_checkpoint.pt
+output_dir: outputs/rgb_trackon2_fair_ft
+freeze_rgb_tracker: false
+
+syn_real_training: true
+schedule_syn_weight: false
+sampling_weights: {synthetic: 5, erf: 3, dsec: 2}
+updates_per_epoch: 175
+synthetic_frame_interval: 1
+synthetic_frame_interval_weights: {1: 1}
+event_kubric_root: /remote-home/share/cjk/track_on/data/event_kubric
+event_kubric_sources:
+  - {name: train_batch, weight: 21, val_fraction: 0.1}
+  - {name: train_seq, weight: 21, val_fraction: 0.1}
+  - {name: train_batch_panning, weight: 14, val_fraction: 0.1}
+  - {name: train_seq_panning, weight: 14, val_fraction: 0.1}
+  - {name: fast_batch, weight: 9, val_fraction: 0.1}
+  - {name: fast_seq, weight: 9, val_fraction: 0.1}
+  - {name: fast_batch_panning, weight: 6, val_fraction: 0.1}
+  - {name: fast_seq_panning, weight: 6, val_fraction: 0.1}
+spatial_augmentation: true
+spatial_scale_range: [1.0, 1.2]
+photometric_augmentation: true
+rgb_degradation: {hard_degrade_clip_prob: 0.35, align_teacher_color: false, kind_weights: [0.45, 0.30, 0.25], overexp_local_prob: 0.9}
+
+input_size: [384, 512]
+T: 24
+warmup_steps: 24
+warmup_fallback: true
+N: 192
+min_query_points: null
+min_visible_fraction: 0.5
+val_fraction: 0.1
+split_seed: 1234
+bs: 1
+num_workers: 8
+val_num_workers: 8
+
+M: 24
+rgb_memory_size: 0
+D: 256
+K: 16
+decoder_layer_num: 3
+predicton_head_layer_num: 3
+rerank_layer_num: 3
+vit_backbone: dinov3_s_plus
+vit_pretrained_path: /remote-home/share/cjk/track_on/checkpoints/dinov3_hf/vits16plus_lvd1689m
+vit_upsample_factor: 1.143
+grad_checkpoint: true
+event_channels: 0
+event_fusion_type: simple
+
+pixel_center_coords: false
+iterative_prediction_head: false
+flow_augmented_rerank: false
+rerank_c2_fusion: false
+modality_memory_reliability: false
+
+lambda_patch_cls: 3.0
+delta_v: 0.8
+memory_mask_probability: 0.1
+epoch_num: 30
+grad_accum_steps: 4
+save_every: 5
+log_every: 20
+lr: 0.00002
+warmup_ratio: 0.03
+warmup_start_factor: 0.01
+wd: 0.00001
+amp: true
+amp_init_scale: 1024
+seed: 1234
+
+feature_distill: {enabled: false}

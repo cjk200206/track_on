@@ -1,5 +1,6 @@
 """Real Frame-Event clips with cached events and offline first-frame queries."""
 
+from contextlib import nullcontext
 import copy
 import json
 import math
@@ -331,16 +332,19 @@ class FrameEventReal(Dataset):
         tracks = np.where(valid[..., None], tracks, 0).astype(np.float32)
         height, width = args.input_size
         length = len(rows)
+        rgb_only = getattr(args, "event_channels", 10) == 0
         rgb_degraded = np.zeros(length, dtype=np.bool_)
         video = np.empty((length, 3, height, width), dtype=np.float32)
-        events = np.empty((length, 10, height, width), dtype=np.float32)
-        events[0] = 0  # Discard events before this clip's RGB/query initialization.
+        events = np.empty((length, 0 if rgb_only else 10, height, width), dtype=np.float32)
+        if not rgb_only:
+            events[0] = 0  # Discard events before this clip's RGB/query initialization.
         drop_weights = getattr(args, "rgb_drop_stride_weights", None) if self.training else None
         drop = 1
-        if drop_weights:
+        if drop_weights and not rgb_only:
             weights = np.asarray(list(drop_weights.values()), dtype=np.float64)
             drop = int(rng.choice(list(drop_weights), p=weights / weights.sum()))
-        new_rgb = np.arange(length) % (args.rgb_native_interval // stride * drop) == 0
+        new_rgb = (np.ones(length, dtype=np.bool_) if rgb_only
+                   else np.arange(length) % (args.rgb_native_interval // stride * drop) == 0)
         sequence = Path(args.root) / record["sequence"] / args.rgb_directory
         event_path = Path(args.event_roots[stride]) / f"{record['sequence']}.h5"
         transforms = sample_photometric_augmentation() if self.photometric_augmentation else ()
@@ -363,7 +367,7 @@ class FrameEventReal(Dataset):
             blur_frames = int(rng.choice(self.temporal_blur.get("frames", (3, 5, 7))))
             transforms = [(transform, parameters) for transform, parameters in transforms
                           if transform not in (_apply_gaussian_blur, _apply_motion_blur)]
-        with h5py.File(event_path, "r") as cache:
+        with (nullcontext() if rgb_only else h5py.File(event_path, "r")) as cache:
             for step, event_row in enumerate(timing["event_rows"]):
                 need_teacher = self.feature_distill and step >= timing["warmup_steps"]
                 raw_rgb = None
@@ -391,7 +395,7 @@ class FrameEventReal(Dataset):
                     elif self.photometric_augmentation:
                         rgb = apply_photometric_augmentation(rgb, transforms)
                 video[step] = rgb.transpose(2, 0, 1)
-                if step:
+                if step and not rgb_only:
                     # Read and resize one original-resolution surface at a time.
                     surface = cv2.resize(cache["time_surface"][event_row], (width, height))
                     events[step] = surface.transpose(2, 0, 1)
