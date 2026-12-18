@@ -18,7 +18,7 @@ real_sources:
     rgb_native_interval: 2
     rgb_drop_stride_weights: {1: 3, 2: 3, 4: 2, 6: 1, 8: 1}
 
-checkpoint_path: outputs/frame_event_fspu_v4_sym_s1b_longrec/RUN/best.pt
+checkpoint_path: outputs/frame_event_fspu_v4_sym_s1b_longrec/20261214_204340/best.pt
 output_dir: outputs/frame_event_fspu_v4_sym_s2b_longrec_ft
 freeze_rgb_tracker: false
 
